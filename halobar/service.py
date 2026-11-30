@@ -28,7 +28,17 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Callable, Protocol
 
-from .device.screen import Align, DisplaySnapshot, RenderError, Screen, Scroll, gamma_correct_rgb
+from .device.screen import (
+    Align,
+    DisplaySnapshot,
+    EQState,
+    HardwareInfo,
+    RenderError,
+    Screen,
+    Scroll,
+    gamma_correct_rgb,
+)
+from .hud import NotifyBanner, PomodoroTimer, SystemMonitor
 from .lyrics import Lyrics, NeteaseClient
 from .media import Playback, PlaybackReader
 from .sync import EngineConfig, LyricsEngine
@@ -61,6 +71,15 @@ class ServiceStatus:
     color: tuple[int, int, int] = (255, 255, 255)
     ambient: dict[str, object] = field(default_factory=lambda: {
         "enabled": True, "effect": 1, "color": [195, 185, 255], "brightness": 100, "speed": 8,
+    })
+    hardware: dict[str, object] = field(default_factory=lambda: HardwareInfo().as_dict())
+    eq: dict[str, object] = field(default_factory=lambda: EQState().as_dict())
+    desk: dict[str, object] = field(default_factory=lambda: {
+        "mode": "off",
+        "sysmon": {"cpu_percent": 0, "ram_percent": 0, "ram_used_gb": 0.0, "ram_total_gb": 0.0},
+        "pomodoro": {"phase": "work", "running": False, "remaining": 1500, "work_min": 25, "break_min": 5, "completed": 0, "display": "专注暂停 25:00"},
+        "notify_active": False,
+        "notify_text": "",
     })
     clock_offset: float = 0.0
     lyric_index: int = -1
@@ -106,6 +125,9 @@ class ServiceConfig:
     color: tuple[int, int, int] | None = None
     color_calibration: bool = True
     ambient_sync_color: bool = False
+    auto_sync_time: bool = True
+    clock_format: str = "24h"
+    desk_mode: str = "off"
     standby_scene: int | None = 8
     standby_after: float = 20.0
     poll_seconds: float = 0.1
@@ -173,6 +195,15 @@ class LyricsService:
         self._scene_request: tuple[int, int] | None = None
         self._color_request: tuple[int, int, int] | None = None
         self._ambient_request: dict[str, object] | None = None
+        self._hw_request: dict[str, object] | None = None
+        self._eq_request: dict[str, object] | None = None
+        self._hw_info: HardwareInfo = HardwareInfo()
+        self._next_hw_refresh: float = 0.0
+        self._sysmon = SystemMonitor()
+        self._pomodoro = PomodoroTimer()
+        self._notify_banner: NotifyBanner | None = None
+        self._last_hud_text: str = ""
+        self._hud_active: bool = False
         self._update_thread: threading.Thread | None = None
         self._update_check_requested = threading.Event()
         self._update_apply_requested = threading.Event()
@@ -316,6 +347,113 @@ class LyricsService:
             if "speed" in changes:
                 cur["speed"] = changes["speed"]
             self._status = replace(self._status, ambient=cur, updated_at=time.time())
+
+    # ---------------------------------------------- A160 hardware, EQ & Desk HUD
+    def request_hardware(self, **changes: object) -> None:
+        """Queue hardware control operations for the single HID writer thread."""
+        allowed = {
+            "volume", "smart_light", "beep", "shutdown_minutes",
+            "sync_time", "clock_format", "bt_name", "clear_pairing",
+            "power_off", "reset_ambient",
+        }
+        clean = {k: v for k, v in changes.items() if k in allowed and v is not None}
+        if not clean:
+            return
+        with self._lock:
+            merged = dict(self._hw_request or {})
+            merged.update(clean)
+            self._hw_request = merged
+            cur = dict(self._status.hardware)
+            if "volume" in clean:
+                cur["volume"] = max(0, min(16, int(clean["volume"])))  # type: ignore[arg-type]
+            if "smart_light" in clean:
+                cur["smart_light"] = bool(clean["smart_light"])
+            if "beep" in clean:
+                cur["beep"] = bool(clean["beep"])
+            if "shutdown_minutes" in clean:
+                cur["shutdown_minutes"] = max(0, min(1440, int(clean["shutdown_minutes"])))  # type: ignore[arg-type]
+            self._status = replace(self._status, hardware=cur, updated_at=time.time())
+
+    def request_eq(self, *, mode: int | None = None, bands: list[int] | None = None,
+                   reset: bool = False) -> None:
+        """Queue EQ preset switch or 6-band custom DSP EQ write."""
+        req: dict[str, object] = {}
+        if reset:
+            req["reset"] = True
+        if mode is not None:
+            val = int(mode)
+            if not 0 <= val <= 3:
+                raise ValueError("eq mode must be 0..3")
+            req["mode"] = val
+        if bands is not None:
+            if not isinstance(bands, list) or len(bands) != 6:
+                raise ValueError("bands must be a list of 6 integers (-6..+6)")
+            req["bands"] = [max(-6, min(6, int(g))) for g in bands]
+        if not req:
+            return
+        with self._lock:
+            merged = dict(self._eq_request or {})
+            merged.update(req)
+            self._eq_request = merged
+
+    def request_desk(self, *, mode: str | None = None, pomodoro_action: str | None = None,
+                     work_min: int | None = None, break_min: int | None = None) -> dict[str, object]:
+        """Configure Desk HUD mode (off/sysmon/pomodoro) and Pomodoro controls."""
+        with self._lock:
+            if mode is not None:
+                if mode not in ("off", "sysmon", "pomodoro"):
+                    raise ValueError("desk mode must be off/sysmon/pomodoro")
+                self.config.desk_mode = mode
+                if mode == "off" and self._hud_active and self._engine is not None:
+                    self._hud_active = False
+                    self._last_hud_text = ""
+                    self._engine.force_redraw()
+            if work_min is not None or break_min is not None:
+                self._pomodoro.configure(work_min=work_min, break_min=break_min)
+            if pomodoro_action == "start":
+                self._pomodoro.start()
+                if self.config.desk_mode == "off":
+                    self.config.desk_mode = "pomodoro"
+            elif pomodoro_action == "pause":
+                self._pomodoro.pause()
+            elif pomodoro_action == "reset":
+                self._pomodoro.reset()
+            elif pomodoro_action == "skip":
+                self._pomodoro.skip()
+            elif pomodoro_action is not None:
+                raise ValueError(f"unknown pomodoro_action {pomodoro_action!r}")
+            desk_dict = self._desk_snapshot_locked()
+            self._status = replace(self._status, desk=desk_dict, updated_at=time.time())
+            return desk_dict
+
+    def push_notify(self, text: str, *, duration: float = 10.0,
+                    rgb: tuple[int, int, int] | None = None) -> dict[str, object]:
+        """Display a temporary RAM-only notification banner on the speaker screen."""
+        clean = (text or "").strip()
+        if not clean:
+            raise ValueError("通知内容不能为空")
+        secs = max(2.0, min(120.0, float(duration)))
+        with self._lock:
+            self._notify_banner = NotifyBanner(
+                text=clean[:48],
+                expires_at=time.monotonic() + secs,
+                color=rgb,
+            )
+            self._last_hud_text = ""
+            desk_dict = self._desk_snapshot_locked()
+            self._status = replace(self._status, desk=desk_dict, updated_at=time.time())
+            return desk_dict
+
+    def _desk_snapshot_locked(self) -> dict[str, object]:
+        now = time.monotonic()
+        banner = self._notify_banner if (self._notify_banner and self._notify_banner.active(now)) else None
+        return {
+            "mode": self.config.desk_mode,
+            "sysmon": self._sysmon.sample().as_dict(),
+            "pomodoro": self._pomodoro.as_dict(),
+            "notify_active": banner is not None,
+            "notify_text": banner.text if banner is not None else "",
+        }
 
     def media_diagnostics(self) -> dict[str, object]:
         if self._playback_reader is None:
@@ -537,6 +675,9 @@ class LyricsService:
         color: list[int] | tuple[int, int, int] | None | str = "keep",
         color_calibration: bool | None = None,
         ambient_sync_color: bool | None = None,
+        auto_sync_time: bool | None = None,
+        clock_format: str | None = None,
+        desk_mode: str | None = None,
     ) -> None:
         """Apply live settings from the console."""
         with self._lock:
@@ -591,6 +732,16 @@ class LyricsService:
                 self.config.ambient_sync_color = bool(ambient_sync_color)
                 if self.config.ambient_sync_color and self.config.color is not None:
                     self._queue_ambient_locked({"rgb": self._hardware_color(self.config.color)})
+            if auto_sync_time is not None:
+                self.config.auto_sync_time = bool(auto_sync_time)
+            if clock_format is not None:
+                if clock_format not in ("24h", "12h"):
+                    raise ValueError("clock_format must be 24h or 12h")
+                self.config.clock_format = clock_format
+            if desk_mode is not None:
+                if desk_mode not in ("off", "sysmon", "pomodoro"):
+                    raise ValueError("desk_mode must be off/sysmon/pomodoro")
+                self.config.desk_mode = desk_mode
             if color != "keep":
                 if color is None:
                     self.config.color = None
@@ -688,6 +839,24 @@ class LyricsService:
                             log.info("ambient light updated: %s", amb_dict)
                         except (RenderError, OSError, ValueError) as exc:
                             self._set_status(last_error=str(exc))
+                if self._hw_request is not None:
+                    with self._lock:
+                        hw_req, self._hw_request = self._hw_request, None
+                    if hw_req is not None:
+                        await loop.run_in_executor(None, self._apply_hardware_request, hw_req)
+                if self._eq_request is not None:
+                    with self._lock:
+                        eq_req, self._eq_request = self._eq_request, None
+                    if eq_req is not None:
+                        await loop.run_in_executor(None, self._apply_eq_request, eq_req)
+                if time.monotonic() >= self._next_hw_refresh and hasattr(self._screen, "get_hardware_info"):
+                    self._next_hw_refresh = time.monotonic() + 30.0
+                    try:
+                        info = await loop.run_in_executor(None, self._screen.get_hardware_info)
+                        self._hw_info = info
+                        self._set_status(hardware=info.as_dict())
+                    except Exception:  # noqa: BLE001 - periodic telemetry is best-effort
+                        pass
                 if self._scene_request is not None:
                     with self._lock:
                         req, self._scene_request = self._scene_request, None
@@ -752,6 +921,33 @@ class LyricsService:
             except Exception as exc:  # noqa: BLE001 - ambient query is optional
                 log.debug("ambient state query failed: %s", exc)
 
+        hw_dict = dict(self._status.hardware)
+        if hasattr(screen, "get_hardware_info"):
+            try:
+                hw_info = await loop.run_in_executor(None, screen.get_hardware_info)
+                self._hw_info = hw_info
+                hw_dict = hw_info.as_dict()
+            except Exception as exc:  # noqa: BLE001
+                log.debug("hardware info query failed: %s", exc)
+
+        eq_dict = dict(self._status.eq)
+        if hasattr(screen, "get_eq"):
+            try:
+                eq_state = await loop.run_in_executor(None, screen.get_eq)
+                eq_dict = eq_state.as_dict()
+            except Exception as exc:  # noqa: BLE001
+                log.debug("eq query failed: %s", exc)
+
+        if self.config.auto_sync_time and hasattr(screen, "sync_time"):
+            try:
+                await loop.run_in_executor(
+                    None, lambda: screen.sync_time(hour_format=self.config.clock_format)
+                )
+                log.info("RTC clock calibrated (%s)", self.config.clock_format)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("RTC calibration skipped: %s", exc)
+
+        self._next_hw_refresh = time.monotonic() + 30.0
         self._screen = screen
         self._snapshot = snapshot
         hw_color = self._hardware_color(self.config.color)
@@ -780,9 +976,75 @@ class LyricsService:
         log.info("device connected (firmware %s)", screen.firmware)
         self._set_status(
             connected=True, firmware=screen.firmware, state="following",
-            color=device_rgb, ambient=ambient_dict, last_error="",
+            color=device_rgb, ambient=ambient_dict, hardware=hw_dict, eq=eq_dict,
+            last_error="",
         )
         return True
+
+    def _apply_hardware_request(self, req: dict[str, object]) -> None:
+        screen = self._screen
+        if screen is None:
+            return
+        try:
+            info = self._hw_info
+            if "volume" in req and hasattr(screen, "set_volume"):
+                vol, max_vol = screen.set_volume(int(req["volume"]))  # type: ignore[arg-type]
+                info = replace(info, volume=vol, max_volume=max_vol)
+                log.info("hardware volume set to %d/%d", vol, max_vol)
+            if "smart_light" in req and hasattr(screen, "set_smart_light"):
+                val = screen.set_smart_light(bool(req["smart_light"]), prefix=info.smart_light_prefix)
+                info = replace(info, smart_light=val)
+                log.info("smart light set to %s", val)
+            if "beep" in req and hasattr(screen, "set_beep"):
+                val = screen.set_beep(bool(req["beep"]), prefix=info.beep_prefix, slot=info.beep_slot)
+                info = replace(info, beep=val)
+                log.info("beep tone set to %s", val)
+            if "shutdown_minutes" in req and hasattr(screen, "set_shutdown_timer"):
+                mins = screen.set_shutdown_timer(int(req["shutdown_minutes"]))  # type: ignore[arg-type]
+                info = replace(info, shutdown_minutes=mins)
+                log.info("shutdown timer set to %d min", mins)
+            if req.get("sync_time") and hasattr(screen, "sync_time"):
+                fmt = str(req.get("clock_format") or self.config.clock_format)
+                screen.sync_time(hour_format=fmt)
+                log.info("RTC clock synced (%s)", fmt)
+            if "bt_name" in req and hasattr(screen, "set_bt_name"):
+                new_name = screen.set_bt_name(str(req["bt_name"]))
+                info = replace(info, bt_name=new_name)
+                log.info("bluetooth name set to %r", new_name)
+            if req.get("clear_pairing") and hasattr(screen, "clear_bt_pairing"):
+                screen.clear_bt_pairing()
+                log.info("bluetooth pairing records cleared")
+            if req.get("reset_ambient") and hasattr(screen, "reset_ambient"):
+                amb = screen.reset_ambient()
+                self._set_status(ambient=amb.as_dict())
+                log.info("ambient light reset to default")
+            if req.get("power_off") and hasattr(screen, "power_off"):
+                screen.power_off()
+                log.info("speaker power-off command sent")
+            self._hw_info = info
+            self._set_status(hardware=info.as_dict())
+        except (RenderError, OSError, ValueError) as exc:
+            self._set_status(last_error=str(exc))
+
+    def _apply_eq_request(self, req: dict[str, object]) -> None:
+        screen = self._screen
+        if screen is None:
+            return
+        try:
+            eq_state: EQState | None = None
+            if req.get("reset") and hasattr(screen, "reset_custom_eq"):
+                eq_state = screen.reset_custom_eq()
+                log.info("custom EQ reset to flat")
+            if "bands" in req and hasattr(screen, "set_custom_eq"):
+                eq_state = screen.set_custom_eq(req["bands"])  # type: ignore[arg-type]
+                log.info("custom 6-band EQ updated: %s", req["bands"])
+            elif "mode" in req and hasattr(screen, "set_eq_mode"):
+                eq_state = screen.set_eq_mode(int(req["mode"]))  # type: ignore[arg-type]
+                log.info("EQ preset mode switched to %s", eq_state.mode_name)
+            if eq_state is not None:
+                self._set_status(eq=eq_state.as_dict())
+        except (RenderError, OSError, ValueError) as exc:
+            self._set_status(last_error=str(exc))
 
     def _effective_media_interval(self) -> float:
         if self._playback_reader is not None and self._playback_reader.sixk.online:
@@ -877,6 +1139,49 @@ class LyricsService:
         if offset_changed and playback is not None and playback.valid:
             self._persist_track_offset(playback.track_key, self._engine.clock.offset)
 
+        # Desk HUD / Pomodoro / Temporary RAM-only Notification Banner
+        now = time.monotonic()
+        with self._lock:
+            pomo_done = self._pomodoro.tick()
+            if pomo_done:
+                self._notify_banner = NotifyBanner(text=pomo_done, expires_at=now + 10.0)
+                self._last_hud_text = ""
+            banner = self._notify_banner if (self._notify_banner and self._notify_banner.active(now)) else None
+            if self._notify_banner is not None and banner is None:
+                self._notify_banner = None
+            desk_mode = self.config.desk_mode
+            desk_dict = self._desk_snapshot_locked()
+
+        is_playing = playback is not None and playback.valid and playback.playing
+        hud_text = ""
+        hud_color = self._hardware_color(self.config.color)
+        if banner is not None:
+            hud_text = banner.text
+            if banner.color is not None:
+                hud_color = self._hardware_color(banner.color)
+        elif not is_playing and desk_mode == "sysmon":
+            hud_text = self._sysmon.sample().hud_line()
+        elif not is_playing and desk_mode == "pomodoro":
+            hud_text = self._pomodoro.display_text()
+
+        if hud_text and self._screen is not None:
+            if hud_text != self._last_hud_text:
+                self._screen.show_text(hud_text, align=Align.CENTER, color=hud_color)
+                self._last_hud_text = hud_text
+            self._hud_active = True
+            self._set_status(
+                display_text=hud_text,
+                display_mode="text",
+                desk=desk_dict,
+                state="idle" if not is_playing else "following",
+            )
+            return
+
+        if self._hud_active:
+            self._hud_active = False
+            self._last_hud_text = ""
+            self._engine.force_redraw()
+
         self._engine.tick(playback)
 
         smtc_health = "custom"
@@ -891,6 +1196,7 @@ class LyricsService:
                 display_text=self._engine.current_chunk,
                 display_mode=self._engine.display_mode,
                 display_scene=self._engine.display_scene,
+                desk=desk_dict,
                 lyric_index=-1, smtc_health=smtc_health, state="idle",
             )
             return
@@ -910,6 +1216,7 @@ class LyricsService:
             display_text=self._engine.current_chunk,
             display_mode=self._engine.display_mode,
             display_scene=self._engine.display_scene,
+            desk=desk_dict,
             clock_offset=round(self._engine.clock.offset, 2),
             lyric_index=self._engine.current_line_index,
             lyric_count=len(self._engine.lyrics.lines),

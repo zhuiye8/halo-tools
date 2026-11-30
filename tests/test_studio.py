@@ -38,6 +38,16 @@ def test_billboard_static_and_animated_render():
     assert len(bitmap.encode(anim)) == 4 * 8 * 133
 
 
+def test_billboard_cjk_mono_hint_not_blob():
+    for style in ("heiti", "song", "pixel", "yahei"):
+        asset = billboard.render("zhuiye 音响", font_style=style, font_size=20, bold_stroke=0, border="pill")
+        img = asset.frames[0]
+        assert img.mode == "1"
+        # Inside text region, pixels must have crisp white/black contrast (not a solid filled blob).
+        lit = sum(1 for px in img.getdata() if px)
+        assert 200 < lit < 2200, f"unexpected pixel density for {style}: {lit}"
+
+
 def test_billboard_rejects_empty():
     with pytest.raises(bitmap.AssetError):
         billboard.render("   ")

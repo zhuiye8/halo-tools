@@ -134,6 +134,9 @@ class ConsoleServer:
             "color": list(config.color) if config.color is not None else None,
             "color_calibration": config.color_calibration,
             "ambient_sync_color": config.ambient_sync_color,
+            "auto_sync_time": config.auto_sync_time,
+            "clock_format": config.clock_format,
+            "desk_mode": config.desk_mode,
             "scroll_long_lines": config.scroll_long_lines,
             "line_mode": config.line_mode,
             "lyric_lang": config.lyric_lang,
@@ -208,7 +211,8 @@ class ConsoleServer:
         kwargs: dict[str, object] = {}
         for key in ("align", "scroll_long_lines", "line_mode", "lyric_lang",
                     "page_units", "standby_after", "standby_scene_option",
-                    "color_calibration", "ambient_sync_color"):
+                    "color_calibration", "ambient_sync_color",
+                    "auto_sync_time", "clock_format", "desk_mode"):
             if key in payload and payload[key] is not None:
                 kwargs[key] = payload[key]
         if "animation" in payload:
@@ -239,6 +243,9 @@ class ConsoleServer:
             self.settings.apply_color(config.color)
             self.settings.color_calibration = config.color_calibration
             self.settings.ambient_sync_color = config.ambient_sync_color
+            self.settings.auto_sync_time = config.auto_sync_time
+            self.settings.clock_format = config.clock_format
+            self.settings.desk_mode = config.desk_mode
             self.settings.scroll_long_lines = config.scroll_long_lines
             self.settings.line_mode = config.line_mode
             self.settings.standby_after = config.standby_after
@@ -287,6 +294,81 @@ class ConsoleServer:
         except ValueError as exc:
             return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
         return HTTPStatus.OK, {"ok": True, "status": self.status_payload()}
+
+    def handle_hardware(self, payload: dict) -> tuple[int, dict]:
+        kwargs: dict[str, object] = {}
+        for int_key in ("volume", "shutdown_minutes"):
+            if int_key in payload and payload[int_key] is not None:
+                try:
+                    kwargs[int_key] = int(payload[int_key])
+                except (TypeError, ValueError):
+                    return HTTPStatus.BAD_REQUEST, {"error": f"{int_key} must be an integer"}
+        for bool_key in ("smart_light", "beep", "sync_time", "clear_pairing", "power_off", "reset_ambient"):
+            if bool_key in payload and payload[bool_key] is not None:
+                kwargs[bool_key] = bool(payload[bool_key])
+        if "clock_format" in payload and payload["clock_format"] in ("24h", "12h"):
+            kwargs["clock_format"] = payload["clock_format"]
+            self.service.update_config(clock_format=payload["clock_format"])
+            if self.settings is not None:
+                self.settings.clock_format = payload["clock_format"]
+                self.settings.save()
+        if "bt_name" in payload and payload["bt_name"] is not None:
+            name = str(payload["bt_name"]).strip()
+            if not name or len(name.encode("utf-8")) > 30:
+                return HTTPStatus.BAD_REQUEST, {"error": "蓝牙名称需为 1–30 字节"}
+            kwargs["bt_name"] = name
+        if not kwargs:
+            return HTTPStatus.BAD_REQUEST, {"error": "no hardware parameter provided"}
+        self.service.request_hardware(**kwargs)
+        return HTTPStatus.OK, {"ok": True, "status": self.status_payload()}
+
+    def handle_eq(self, payload: dict) -> tuple[int, dict]:
+        mode = payload.get("mode")
+        bands = payload.get("bands")
+        reset = bool(payload.get("reset", False))
+        try:
+            self.service.request_eq(
+                mode=int(mode) if mode is not None else None,
+                bands=[int(x) for x in bands] if isinstance(bands, list) else None,
+                reset=reset,
+            )
+        except (TypeError, ValueError) as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+        return HTTPStatus.OK, {"ok": True, "status": self.status_payload()}
+
+    def handle_desk(self, payload: dict) -> tuple[int, dict]:
+        try:
+            desk = self.service.request_desk(
+                mode=str(payload["mode"]) if payload.get("mode") is not None else None,
+                pomodoro_action=str(payload["pomodoro_action"]) if payload.get("pomodoro_action") is not None else None,
+                work_min=int(payload["work_min"]) if payload.get("work_min") is not None else None,
+                break_min=int(payload["break_min"]) if payload.get("break_min") is not None else None,
+            )
+        except (TypeError, ValueError) as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+        if self.settings is not None and payload.get("mode") in ("off", "sysmon", "pomodoro"):
+            self.settings.desk_mode = str(payload["mode"])
+            self.settings.save()
+        return HTTPStatus.OK, {"ok": True, "desk": desk, "status": self.status_payload()}
+
+    def handle_notify(self, payload: dict) -> tuple[int, dict]:
+        text = str(payload.get("text") or "").strip()
+        try:
+            duration = float(payload.get("duration") if payload.get("duration") is not None else 10.0)
+        except (TypeError, ValueError):
+            duration = 10.0
+        rgb_raw = payload.get("rgb")
+        rgb: tuple[int, int, int] | None = None
+        if isinstance(rgb_raw, list) and len(rgb_raw) == 3:
+            try:
+                rgb = (int(rgb_raw[0]), int(rgb_raw[1]), int(rgb_raw[2]))
+            except (TypeError, ValueError):
+                return HTTPStatus.BAD_REQUEST, {"error": "rgb must be 3 integers"}
+        try:
+            desk = self.service.push_notify(text, duration=duration, rgb=rgb)
+        except ValueError as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+        return HTTPStatus.OK, {"ok": True, "desk": desk, "status": self.status_payload()}
 
     def handle_lyrics(self) -> tuple[int, dict]:
         return HTTPStatus.OK, self.service.lyrics_timeline()
@@ -857,6 +939,14 @@ def _make_handler(server: ConsoleServer):
                 status, data = server.handle_settings(payload)
             elif path == "/api/ambient":
                 status, data = server.handle_ambient(payload)
+            elif path == "/api/hardware":
+                status, data = server.handle_hardware(payload)
+            elif path == "/api/eq":
+                status, data = server.handle_eq(payload)
+            elif path == "/api/desk":
+                status, data = server.handle_desk(payload)
+            elif path == "/api/notify":
+                status, data = server.handle_notify(payload)
             elif path == "/api/lyrics/select":
                 status, data = server.handle_lyric_select(payload)
             elif path == "/api/asset/inspect":

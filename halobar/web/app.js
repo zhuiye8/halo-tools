@@ -739,7 +739,12 @@ async function refresh() {
       }
       syncSwatches(s.settings.color || s.color);
       syncAmbientUI(s.ambient);
+      $('auto-sync-time').checked = s.settings.auto_sync_time !== false;
+      setSegValue('clock-fmt-seg', s.settings.clock_format || '24h');
     }
+    syncHardwareUI(s.hardware, s.connected);
+    syncEqUI(s.eq);
+    syncDeskUI(s.desk);
 
     const uploadPct = Math.round((s.upload_progress || 0) * 100);
     $('asset-bar').style.width = uploadPct + '%';
@@ -956,6 +961,333 @@ $('ambient-speed').addEventListener('input', () => {
   clearTimeout(ambSpeedDebounce);
   ambSpeedDebounce = setTimeout(() => updateAmbient({ enabled: true, speed: val }), 160);
 });
+
+// ----------------------------------------- Control tabs, EQ, Hardware & Desk HUD
+$('ctrl-tabs').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-tab]');
+  if (!btn) return;
+  const tab = btn.dataset.tab;
+  $('ctrl-tabs').querySelectorAll('button[data-tab]').forEach((b) => {
+    const on = b.dataset.tab === tab;
+    b.setAttribute('aria-selected', String(on));
+    b.setAttribute('aria-pressed', String(on));
+  });
+  $('ctrl-pane-display').hidden = tab !== 'display';
+  $('ctrl-pane-eq').hidden = tab !== 'eq';
+  $('ctrl-pane-device').hidden = tab !== 'device';
+  if (tab === 'eq') paintAllSliders();
+});
+
+let lastPomoRunning = false;
+function syncHardwareUI(hw, connected) {
+  if (!hw) return;
+  const batEl = $('bat-chip');
+  if (connected && hw.battery !== null && hw.battery !== undefined) {
+    batEl.hidden = false;
+    batEl.textContent = `电量 ${hw.battery}%${hw.charging ? ' · 充电' : ''}`;
+    batEl.className = 'chip no-dot mono ' + (hw.battery <= 15 && !hw.charging ? 'warn' : '');
+  } else {
+    batEl.hidden = true;
+  }
+  if (document.activeElement !== $('hw-volume')) {
+    const maxV = Number(hw.max_volume || 16);
+    const curV = Number(hw.volume ?? maxV);
+    $('hw-volume').max = String(maxV);
+    $('hw-volume').value = String(curV);
+    $('hw-volume-val').textContent = `${curV}/${maxV}`;
+    paintSlider($('hw-volume'));
+  }
+  if (document.activeElement !== $('hw-smart-light')) {
+    $('hw-smart-light').checked = hw.smart_light !== false;
+  }
+  if (document.activeElement !== $('hw-beep')) {
+    $('hw-beep').checked = hw.beep !== false;
+  }
+  if (document.activeElement !== $('hw-shutdown')) {
+    const mins = Number(hw.shutdown_minutes || 0);
+    const sel = $('hw-shutdown');
+    const match = Array.from(sel.options).some((o) => Number(o.value) === mins);
+    sel.value = match ? String(mins) : '0';
+    syncSelectUI(sel);
+  }
+  $('hw-bt-name').textContent = hw.bt_name || '花再 Halo PixelBar';
+  $('hw-bt-mac').textContent = hw.bt_mac ? `MAC: ${hw.bt_mac}` : 'MAC: 未读取';
+}
+
+function syncEqUI(eq) {
+  if (!eq) return;
+  setSegValue('eq-mode-seg', eq.mode ?? 0);
+  const bands = eq.bands || [];
+  document.querySelectorAll('.eq-slider').forEach((slider) => {
+    if (document.activeElement === slider) return;
+    const idx = Number(slider.dataset.band);
+    const item = bands[idx];
+    const g = item ? Number(item.gain || 0) : 0;
+    slider.value = String(g);
+    paintSlider(slider);
+    const valEl = document.querySelector(`[data-band-val="${idx}"]`);
+    if (valEl) valEl.textContent = `${g > 0 ? '+' : ''}${g} dB`;
+  });
+}
+
+function syncDeskUI(desk) {
+  if (!desk) return;
+  setSegValue('desk-mode-seg', desk.mode || 'off');
+  const sys = desk.sysmon || {};
+  $('desk-sysmon').textContent = `CPU ${sys.cpu_percent ?? 0}% · RAM ${sys.ram_percent ?? 0}%`;
+  $('desk-ram-detail').textContent = `${Number(sys.ram_used_gb || 0).toFixed(1)} / ${Number(sys.ram_total_gb || 0).toFixed(1)} GB`;
+
+  const pomo = desk.pomodoro || {};
+  lastPomoRunning = !!pomo.running;
+  const rem = Math.max(0, Number(pomo.remaining || 0));
+  const mm = String(Math.floor(rem / 60)).padStart(2, '0');
+  const ss = String(rem % 60).padStart(2, '0');
+  $('pomo-clock').textContent = `${mm}:${ss}`;
+  $('pomo-phase').textContent = pomo.phase === 'break'
+    ? (pomo.running ? '番茄钟 · 休息中' : '番茄钟 · 休息暂停')
+    : (pomo.running ? '番茄钟 · 专注中' : '番茄钟 · 待开始');
+  $('pomo-done').textContent = `今日完成 ${pomo.completed || 0} 轮`;
+  $('btn-pomo-toggle').textContent = pomo.running ? '暂停' : '开始专注';
+}
+
+async function updateHardware(patch, toastText = '') {
+  const res = await api('/api/hardware', {
+    method: 'POST',
+    body: JSON.stringify(patch),
+  });
+  if (res.error) showToast(res.error, true);
+  else if (toastText) showToast(toastText);
+  refresh();
+}
+
+let volDebounce = null;
+$('hw-volume').addEventListener('input', () => {
+  const el = $('hw-volume');
+  paintSlider(el);
+  $('hw-volume-val').textContent = `${el.value}/${el.max || 16}`;
+  clearTimeout(volDebounce);
+  volDebounce = setTimeout(() => updateHardware({ volume: Number(el.value) }), 130);
+});
+
+async function updateEq(patch, toastText = '') {
+  const res = await api('/api/eq', {
+    method: 'POST',
+    body: JSON.stringify(patch),
+  });
+  if (res.error) showToast(res.error, true);
+  else if (toastText) showToast(toastText);
+  refresh();
+}
+
+const EQ_LABELS = { 0: '音乐', 1: '游戏', 2: '电影', 3: '自定义' };
+$('eq-mode-seg').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-val]');
+  if (!btn) return;
+  const mode = Number(btn.dataset.val);
+  setSegValue('eq-mode-seg', mode);
+  updateEq({ mode }, `音效模式：${EQ_LABELS[mode] || mode}`);
+});
+
+function readEqBands() {
+  return Array.from(document.querySelectorAll('.eq-slider'))
+    .sort((a, b) => Number(a.dataset.band) - Number(b.dataset.band))
+    .map((el) => Number(el.value));
+}
+
+let eqBandDebounce = null;
+document.querySelectorAll('.eq-slider').forEach((slider) => {
+  slider.addEventListener('input', () => {
+    paintSlider(slider);
+    const g = Number(slider.value);
+    const valEl = document.querySelector(`[data-band-val="${slider.dataset.band}"]`);
+    if (valEl) valEl.textContent = `${g > 0 ? '+' : ''}${g} dB`;
+    clearTimeout(eqBandDebounce);
+    eqBandDebounce = setTimeout(() => {
+      setSegValue('eq-mode-seg', 3);
+      updateEq({ bands: readEqBands() });
+    }, 150);
+  });
+});
+
+$('eq-presets').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-eq]');
+  if (!btn) return;
+  const bands = btn.dataset.eq.split(',').map(Number);
+  document.querySelectorAll('.eq-slider').forEach((s) => {
+    const idx = Number(s.dataset.band);
+    s.value = String(bands[idx] || 0);
+    paintSlider(s);
+    const valEl = document.querySelector(`[data-band-val="${idx}"]`);
+    if (valEl) valEl.textContent = `${bands[idx] > 0 ? '+' : ''}${bands[idx]} dB`;
+  });
+  setSegValue('eq-mode-seg', 3);
+  updateEq({ bands }, `已应用预设：${btn.textContent}`);
+});
+
+$('btn-eq-reset').onclick = () => updateEq({ reset: true }, '已重置自定义 EQ');
+
+$('hw-smart-light').onchange = () => {
+  const on = $('hw-smart-light').checked;
+  updateHardware({ smart_light: on }, on ? '已开启 30 分钟智能暗屏' : '已关闭智能暗屏（桌面常亮）');
+};
+
+$('hw-beep').onchange = () => {
+  const on = $('hw-beep').checked;
+  updateHardware({ beep: on }, on ? '已开启系统提示音' : '已静音系统提示音');
+};
+
+$('auto-sync-time').onchange = () => patchSettings(
+  { auto_sync_time: $('auto-sync-time').checked },
+  $('auto-sync-time').checked ? '连接音箱时将自动校准时钟' : '已关闭自动校时',
+);
+
+let activeClockFormat = '24h';
+$('clock-fmt-seg').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-val]');
+  if (!btn) return;
+  activeClockFormat = btn.dataset.val;
+  setSegValue('clock-fmt-seg', activeClockFormat);
+  updateHardware({ sync_time: true, clock_format: activeClockFormat }, `时钟已校准为 ${activeClockFormat}`);
+});
+
+$('btn-sync-time').onclick = () => {
+  updateHardware({ sync_time: true, clock_format: activeClockFormat }, '已校准音箱硬件时钟');
+};
+
+$('hw-shutdown').onchange = () => {
+  const mins = Number($('hw-shutdown').value || 0);
+  updateHardware({ shutdown_minutes: mins }, mins > 0 ? `已设定 ${mins} 分钟后关机` : '已取消定时关机');
+};
+
+$('btn-bt-rename').onclick = async () => {
+  const cur = $('hw-bt-name').textContent || '花再 Halo PixelBar';
+  const next = await showConfirm({
+    title: '修改音箱蓝牙名称',
+    body: '最多 30 字节（约 10 个汉字或 30 个英文字符），修改后在蓝牙搜索列表中生效：',
+    inputValue: cur,
+    inputPlaceholder: '输入新的蓝牙名称',
+    confirmText: '保存名称',
+    cancelText: '取消',
+  });
+  if (!next || next === cur) return;
+  updateHardware({ bt_name: next }, `蓝牙名已改为「${next}」`);
+};
+
+$('btn-reset-ambient').onclick = () => updateHardware({ reset_ambient: true }, '氛围灯已恢复默认');
+
+$('btn-bt-clear').onclick = async () => {
+  const ok = await showConfirm({
+    title: '清空蓝牙配对记录？',
+    body: '将断开当前已配对的手机/设备，需要重新在蓝牙列表中连接音箱（不影响 USB 声卡模式）。',
+    confirmText: '清空配对',
+    cancelText: '取消',
+    danger: true,
+  });
+  if (!ok) return;
+  updateHardware({ clear_pairing: true }, '已清空蓝牙配对记录');
+};
+
+$('btn-power-off').onclick = async () => {
+  const ok = await showConfirm({
+    title: '立即关闭音箱电源？',
+    body: '将远程关闭 Halo PixelBar，关机后需手动按音箱电源键重新开机。',
+    confirmText: '确认关机',
+    cancelText: '取消',
+    danger: true,
+  });
+  if (!ok) return;
+  updateHardware({ power_off: true }, '已发送关机指令');
+};
+
+// Desk HUD & Pomodoro & Notify API
+async function updateDesk(patch, toastText = '') {
+  const res = await api('/api/desk', {
+    method: 'POST',
+    body: JSON.stringify(patch),
+  });
+  if (res.error) showToast(res.error, true);
+  else if (toastText) showToast(toastText);
+  if (res.desk) syncDeskUI(res.desk);
+  refresh();
+}
+
+const DESK_LABELS = { off: '默认待机场景', sysmon: '实时系统监控', pomodoro: '专注番茄钟' };
+$('desk-mode-seg').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-val]');
+  if (!btn) return;
+  const mode = btn.dataset.val;
+  setSegValue('desk-mode-seg', mode);
+  updateDesk({ mode }, `空闲副屏：${DESK_LABELS[mode] || mode}`);
+});
+
+$('btn-pomo-toggle').onclick = () => updateDesk({
+  pomodoro_action: lastPomoRunning ? 'pause' : 'start',
+}, lastPomoRunning ? '番茄钟已暂停' : '番茄钟已启动');
+
+$('btn-pomo-skip').onclick = () => updateDesk({ pomodoro_action: 'skip' }, '已切换专注/休息阶段');
+$('btn-pomo-reset').onclick = () => updateDesk({ pomodoro_action: 'reset' }, '番茄钟已重置');
+
+$('pomo-preset-seg').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-work]');
+  if (!btn) return;
+  $('pomo-preset-seg').querySelectorAll('button').forEach((b) => {
+    b.setAttribute('aria-pressed', String(b === btn));
+  });
+  updateDesk({
+    work_min: Number(btn.dataset.work),
+    break_min: Number(btn.dataset.break),
+    pomodoro_action: 'reset',
+  }, `番茄钟已设为 ${btn.dataset.work}/${btn.dataset.break} 分钟`);
+});
+
+let notifyDuration = 10;
+$('notify-dur-seg').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-val]');
+  if (!btn) return;
+  notifyDuration = Number(btn.dataset.val);
+  setSegValue('notify-dur-seg', btn.dataset.val);
+});
+
+async function sendDeskNotify() {
+  const text = $('notify-text').value.trim();
+  if (!text) {
+    showToast('先输入要推送的通知内容', true);
+    $('notify-text').focus();
+    return;
+  }
+  const res = await api('/api/notify', {
+    method: 'POST',
+    body: JSON.stringify({ text, duration: notifyDuration }),
+  });
+  if (res.error) showToast(res.error, true);
+  else {
+    showToast(`已推送通知（持续 ${notifyDuration} 秒）`);
+    $('notify-text').value = '';
+  }
+  refresh();
+}
+
+$('btn-notify-send').onclick = sendDeskNotify;
+$('notify-text').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    sendDeskNotify();
+  }
+});
+
+const notifyCurlCmd = () => {
+  const origin = window.location.origin;
+  return `curl -X POST "${origin}/api/notify" -H "Content-Type: application/json" -H "X-Halo-Token: ${token}" -d '{"text":"构建完成 ✓","duration":10}'`;
+};
+$('notify-curl').textContent = `POST ${window.location.origin}/api/notify  {"text":"构建完成 ✓","duration":10}`;
+$('btn-copy-curl').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(notifyCurlCmd());
+    showToast('已复制 curl 通知命令');
+  } catch (e) {
+    showToast('复制失败，请手动复制', true);
+  }
+};
 
 // ------------------------------------------------------------- env & updates
 function renderEnvironment(env) {
@@ -1703,14 +2035,56 @@ $('btn-showasset').onclick = async () => {
 
 // ------------------------------------------------ Billboard Text Studio
 const bbState = {
-  font_style: 'bold',
+  font_style: 'heiti',
   border: 'corners',
   motion: 'static',
 };
+const CJK_RE = /[\u3400-\u9fff]/;
+const CJK_RECOMMENDED_FONTS = new Set(['heiti', 'song', 'pixel', 'yahei']);
 let bbFrames = [];
 let bbCursor = 0;
 let bbTimer = null;
 let bbRenderDebounce = null;
+
+function updateBillboardCjkTip() {
+  const combined = `${$('bb-text').value} ${$('bb-subtext').value}`;
+  const hasCjk = CJK_RE.test(combined);
+  const tip = $('bb-cjk-tip');
+  if (!tip) return;
+  if (!hasCjk) {
+    tip.hidden = true;
+    return;
+  }
+  const stroke = Number($('bb-stroke').value || 0);
+  const fontOk = CJK_RECOMMENDED_FONTS.has(bbState.font_style);
+  tip.hidden = false;
+  if (stroke > 0 || !fontOk) {
+    tip.className = 'cjk-tip warn';
+    $('bb-cjk-tip-text').textContent = stroke > 0
+      ? '中文开启加粗描边极易糊成一团，建议描边调回 0px 并使用「黑体」「宋体点阵」或「像素点阵」。'
+      : '当前字体更适合英文；含中文推荐切换「黑体」「宋体点阵」或「像素点阵」（描边 0px）。';
+    $('btn-bb-cjk-preset').hidden = false;
+  } else {
+    tip.className = 'cjk-tip';
+    $('bb-cjk-tip-text').textContent = '已启用 1bpp 清晰点阵渲染 · 含中文推荐「黑体」「宋体点阵」「像素点阵」（16–20px，描边 0px）。';
+    $('btn-bb-cjk-preset').hidden = true;
+  }
+}
+
+$('btn-bb-cjk-preset').onclick = () => {
+  bbState.font_style = 'heiti';
+  setSegValue('bb-font-seg', 'heiti');
+  $('bb-stroke').value = 0;
+  $('bb-stroke-val').textContent = '0px';
+  paintSlider($('bb-stroke'));
+  if (Number($('bb-size').value) > 22) {
+    $('bb-size').value = 20;
+    $('bb-size-val').textContent = '20px';
+    paintSlider($('bb-size'));
+  }
+  updateBillboardCjkTip();
+  scheduleBillboardRender(true);
+};
 
 function stopBillboardPlayback() {
   if (bbTimer) { clearTimeout(bbTimer); bbTimer = null; }
@@ -1762,6 +2136,7 @@ async function renderBillboardNow() {
 }
 
 function scheduleBillboardRender(immediate = false) {
+  updateBillboardCjkTip();
   clearTimeout(bbRenderDebounce);
   bbRenderDebounce = setTimeout(renderBillboardNow, immediate ? 0 : 140);
 }

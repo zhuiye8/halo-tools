@@ -16,16 +16,26 @@ from . import bitmap
 
 # Preferred Windows font stacks per style; gracefully falls back to available fonts.
 _FONT_STACKS: dict[str, list[str]] = {
+    "heiti": ["simhei.ttf", "Deng.ttf", "msyh.ttc"],
+    "song": ["simsun.ttc", "Deng.ttf", "simhei.ttf"],
+    "pixel": ["unifont-all.ttf", "simsun.ttc", "simhei.ttf"],
+    "yahei": ["msyh.ttc", "Deng.ttf", "segoeui.ttf", "arial.ttf"],
     "bold": ["msyhbd.ttc", "simhei.ttf", "segoeuib.ttf", "arialbd.ttf"],
-    "sans": ["msyh.ttc", "segoeui.ttf", "arial.ttf"],
-    "mono": ["CascadiaMono.ttf", "consolab.ttf", "consola.ttf", "lucon.ttf", "msyhbd.ttc"],
+    "mono": ["CascadiaMono.ttf", "consolab.ttf", "consola.ttf", "unifont-all.ttf"],
+    # Legacy aliases preserved for backwards compatibility
+    "sans": ["msyh.ttc", "Deng.ttf", "segoeui.ttf", "arial.ttf"],
     "impact": ["impact.ttf", "arialbd.ttf", "msyhbd.ttc", "simhei.ttf"],
-    "serif": ["simsun.ttc", "msyhbd.ttc", "georgia.ttf"],
+    "serif": ["simsun.ttc", "msyh.ttc", "georgia.ttf"],
 }
 
 BORDERS = ("none", "frame", "corners", "pill", "bars")
 MOTION_MODES = ("static", "pulse", "bars", "cursor")
 ALIGNMENTS = ("left", "center", "right")
+
+
+def has_cjk(text: str) -> bool:
+    """Return True when ``text`` contains CJK Unified Ideographs / punctuation."""
+    return any("\u4e00" <= ch <= "\u9fff" or "\u3400" <= ch <= "\u4dbf" for ch in text)
 
 
 def _font_dirs() -> list[Path]:
@@ -90,7 +100,8 @@ def _draw_tracked_text(draw, x: int, y: int, text: str, font, *,
 
 def _draw_border(draw, border: str, *, phase: int = 0, inverted: bool = False) -> None:
     w, h = bitmap.WIDTH, bitmap.HEIGHT
-    fg = 0 if inverted else 255
+    is_mono = getattr(draw, "mode", "L") == "1"
+    fg = (0 if inverted else 1) if is_mono else (0 if inverted else 255)
     if border == "frame":
         draw.rounded_rectangle((1, 1, w - 2, h - 2), radius=4, outline=fg, width=1)
     elif border == "corners":
@@ -119,8 +130,8 @@ def _render_frame(
     text: str,
     *,
     subtext: str = "",
-    font_style: str = "bold",
-    font_size: int = 22,
+    font_style: str = "heiti",
+    font_size: int = 20,
     bold_stroke: int = 0,
     tracking: int = 0,
     align: str = "center",
@@ -132,10 +143,21 @@ def _render_frame(
     from PIL import Image, ImageDraw
 
     w, h = bitmap.WIDTH, bitmap.HEIGHT
-    bg = 255 if invert else 0
-    fg = 0 if invert else 255
-    canvas = Image.new("L", (w, h), bg)
-    draw = ImageDraw.Draw(canvas)
+    # Use FreeType 1-bit monochrome bitmap hinting ("1" mode) whenever stroke == 0
+    # so dense CJK glyphs (e.g. 黑体 / 宋体点阵 / Unifont) stay razor-sharp without
+    # anti-aliased edge bleeding or merged strokes.
+    use_mono_hint = bold_stroke == 0
+    if use_mono_hint:
+        bg = 1 if invert else 0
+        fg = 0 if invert else 1
+        canvas = Image.new("1", (w, h), bg)
+        draw = ImageDraw.Draw(canvas)
+        draw.fontmode = "1"
+    else:
+        bg = 255 if invert else 0
+        fg = 0 if invert else 255
+        canvas = Image.new("L", (w, h), bg)
+        draw = ImageDraw.Draw(canvas)
 
     # Side padding keeps text clear of decorative borders/bars.
     pad_x = 24 if border == "bars" else (12 if border != "none" else 6)
@@ -149,7 +171,7 @@ def _render_frame(
         main_size = max(11, min(15, int(round(font_size * 0.68))))
         sub_size = max(9, min(11, int(round(font_size * 0.48))))
         f_main = _load_font(font_style, main_size)
-        f_sub = _load_font("sans", sub_size)
+        f_sub = _load_font("song" if has_cjk(subtext) else "yahei", sub_size)
         mw, mh = _text_width(draw, display_text, f_main, tracking)
         while mw > inner_w and main_size > 10:
             main_size -= 1
@@ -158,7 +180,7 @@ def _render_frame(
         sw, sh = _text_width(draw, subtext, f_sub, 0)
         while sw > inner_w and sub_size > 8:
             sub_size -= 1
-            f_sub = _load_font("sans", sub_size)
+            f_sub = _load_font("song" if has_cjk(subtext) else "yahei", sub_size)
             sw, sh = _text_width(draw, subtext, f_sub, 0)
 
         m_bbox = draw.textbbox((0, 0), display_text or "A", font=f_main)
@@ -211,8 +233,10 @@ def _render_frame(
     else:
         _draw_border(draw, border, phase=phase, inverted=invert)
 
+    if use_mono_hint:
+        return canvas
     mono = Image.new("1", (w, h))
-    mono.putdata([1 if px >= 128 else 0 for px in canvas.getdata()])
+    mono.putdata([1 if px >= 150 else 0 for px in canvas.getdata()])
     return mono
 
 
@@ -220,8 +244,8 @@ def render(
     text: str,
     *,
     subtext: str = "",
-    font_style: str = "bold",
-    font_size: int = 22,
+    font_style: str = "heiti",
+    font_size: int = 20,
     bold_stroke: int = 0,
     tracking: int = 0,
     align: str = "center",
@@ -236,7 +260,7 @@ def render(
     if not clean_text and not clean_sub:
         raise bitmap.AssetError("请输入至少一行招牌文字")
     if font_style not in _FONT_STACKS:
-        font_style = "bold"
+        font_style = "heiti"
     if align not in ALIGNMENTS:
         align = "center"
     if border not in BORDERS:

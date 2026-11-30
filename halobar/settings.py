@@ -73,6 +73,9 @@ class Settings:
     color: list[int] | None = None     # [R, G, B] or None to follow device
     color_calibration: bool = True     # sRGB -> linear PWM gamma correction for LEDs
     ambient_sync_color: bool = False   # mirror pixel screen colour to surround ambient light
+    auto_sync_time: bool = True        # auto calibrate speaker RTC clock on connect
+    clock_format: str = "24h"          # 24h | 12h
+    desk_mode: str = "off"             # off | sysmon | pomodoro
     auto_check_updates: bool = True
     update_proxy: str = "auto"
     standby_after: float = 20.0

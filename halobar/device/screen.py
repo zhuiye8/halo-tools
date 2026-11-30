@@ -62,6 +62,103 @@ _AMBIENT_RGB_EFFECTS = {1, 3}
 _AMBIENT_SPEED_EFFECTS = {1, 2}
 _AMBIENT_POWER_SLOT = 7
 
+EQ_MODES = {
+    0: "音乐",
+    1: "游戏",
+    2: "电影",
+    3: "自定义",
+}
+DEFAULT_EQ_FREQS = (62, 250, 1000, 4000, 8000, 16000)
+
+
+@dataclass(frozen=True)
+class EQState:
+    """Decoded A160 EQ preset (0xD5) + 6-band custom DSP EQ (0x43)."""
+
+    mode: int = 0
+    raw_index: int = 2
+    freqs: tuple[int, ...] = DEFAULT_EQ_FREQS
+    gains_db: tuple[int, ...] = (0, 0, 0, 0, 0, 0)
+
+    @classmethod
+    def from_custom_bytes(cls, payload: bytes, mode: int = 0) -> "EQState":
+        if len(payload) < 6:
+            return cls(mode=mode)
+        raw_index = payload[0]
+        count = payload[1]
+        band_len = 4 if raw_index in (2, 3, 7, 16) else 6
+        freqs: list[int] = []
+        gains: list[int] = []
+        off = 2
+        for _ in range(count):
+            if off + band_len > len(payload):
+                break
+            freq = int.from_bytes(payload[off + 1:off + 3], "big")
+            raw_gain = payload[off + 3]
+            freqs.append(freq)
+            gains.append(max(-6, min(6, raw_gain - 6)))
+            off += band_len
+        if not freqs:
+            return cls(mode=mode, raw_index=raw_index)
+        return cls(
+            mode=mode,
+            raw_index=raw_index,
+            freqs=tuple(freqs),
+            gains_db=tuple(gains),
+        )
+
+    def encode_custom_bands(self, gains_db: list[int] | tuple[int, ...]) -> bytes:
+        """Build the 24-byte ``0x44`` payload for the 6 hardware DSP bands."""
+        out = bytearray()
+        for idx, freq in enumerate(self.freqs):
+            db = int(gains_db[idx]) if idx < len(gains_db) else 0
+            raw_gain = max(0, min(12, db + 6))
+            out.append(idx)
+            out += int(freq).to_bytes(2, "big")
+            out.append(raw_gain)
+        return bytes(out)
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "mode": self.mode,
+            "mode_name": EQ_MODES.get(self.mode, str(self.mode)),
+            "bands": [
+                {"index": i, "freq": f, "gain": g}
+                for i, (f, g) in enumerate(zip(self.freqs, self.gains_db))
+            ],
+        }
+
+
+@dataclass(frozen=True)
+class HardwareInfo:
+    """Snapshot of A160 hardware controls (volume, battery, smart light, beep, BT, shutdown)."""
+
+    volume: int = 16
+    max_volume: int = 16
+    battery: int | None = None
+    charging: bool = False
+    smart_light: bool = True
+    smart_light_prefix: int = 0x05
+    beep: bool = True
+    beep_prefix: int = 0x0E
+    beep_slot: int = 0x01
+    shutdown_minutes: int = 0
+    bt_mac: str = ""
+    bt_name: str = ""
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "volume": self.volume,
+            "max_volume": self.max_volume,
+            "battery": self.battery,
+            "charging": self.charging,
+            "smart_light": self.smart_light,
+            "beep": self.beep,
+            "shutdown_minutes": self.shutdown_minutes,
+            "bt_mac": self.bt_mac,
+            "bt_name": self.bt_name,
+        }
+
 
 @dataclass(frozen=True)
 class AmbientState:
@@ -527,6 +624,167 @@ class Screen:
 
     def clear_text(self, source: int = protocol.TEXT_SOURCE_CUSTOM) -> None:
         self.set_text("", source=source)
+
+    # --------------------------------------------------- hardware & DSP EQ (A160)
+    def _try_request(self, command: int, payload: bytes = b"", timeout_s: float = 0.6) -> bytes | None:
+        try:
+            return self._request(command, payload, timeout_s=timeout_s)
+        except Exception:  # noqa: BLE001 - optional hardware query
+            return None
+
+    def get_eq(self) -> EQState:
+        mode_raw = self._try_request(protocol.CMD_EQ_GET)
+        mode = int(mode_raw[0]) if mode_raw else 0
+        custom_raw = self._try_request(protocol.CMD_CUSTOM_EQ_GET)
+        if custom_raw:
+            return EQState.from_custom_bytes(custom_raw, mode=mode)
+        return EQState(mode=mode)
+
+    def set_eq_mode(self, mode: int) -> EQState:
+        target = max(0, min(3, int(mode)))
+        self._try_request(protocol.CMD_EQ_SET, bytes([target]), timeout_s=0.8)
+        return self.get_eq()
+
+    def set_custom_eq(self, gains_db: list[int] | tuple[int, ...]) -> EQState:
+        cur = self.get_eq()
+        payload = cur.encode_custom_bands(gains_db)
+        self._try_request(protocol.CMD_CUSTOM_EQ_SET, payload, timeout_s=0.8)
+        # Switch active EQ mode to Custom (3) so user hears the bands immediately.
+        self._try_request(protocol.CMD_EQ_SET, bytes([3]), timeout_s=0.8)
+        return self.get_eq()
+
+    def reset_custom_eq(self) -> EQState:
+        self._try_request(protocol.CMD_CUSTOM_EQ_RESET, b"", timeout_s=0.8)
+        return self.get_eq()
+
+    def get_hardware_info(self) -> HardwareInfo:
+        vol, max_vol = 16, 16
+        raw_vol = self._try_request(protocol.CMD_VOLUME_GET)
+        if raw_vol and len(raw_vol) >= 2:
+            max_vol, vol = int(raw_vol[0]), int(raw_vol[1])
+
+        battery: int | None = None
+        charging = False
+        raw_st = self._try_request(protocol.CMD_STATUS_GET)
+        if raw_st and len(raw_st) >= 5 and raw_st[3] <= 100:
+            battery = int(raw_st[3])
+            charging = raw_st[4] == 1
+        else:
+            raw_bat = self._try_request(protocol.CMD_BATTERY_GET)
+            if raw_bat and raw_bat[0] <= 100:
+                battery = int(raw_bat[0])
+
+        smart_light, sl_prefix = True, 0x05
+        raw_sl = self._try_request(protocol.CMD_SMART_LIGHT_GET)
+        if raw_sl and len(raw_sl) >= 2:
+            sl_prefix, smart_light = int(raw_sl[0]), raw_sl[1] != 0
+
+        beep, beep_prefix, beep_slot = True, 0x0E, 0x01
+        raw_beep = self._try_request(protocol.CMD_BEEP_GET)
+        if raw_beep and len(raw_beep) >= 3:
+            beep_prefix, beep_slot, beep = int(raw_beep[0]), int(raw_beep[1]), raw_beep[2] != 0
+
+        shutdown_minutes = 0
+        raw_sd = self._try_request(protocol.CMD_SHUTDOWN_GET)
+        if raw_sd and len(raw_sd) >= 2:
+            shutdown_minutes = int.from_bytes(raw_sd[:2], "big")
+
+        bt_mac = ""
+        raw_mac = self._try_request(protocol.CMD_MAC_GET)
+        if raw_mac and len(raw_mac) >= 6:
+            bt_mac = ":".join(f"{b:02X}" for b in raw_mac[:6])
+
+        bt_name = ""
+        raw_name = self._try_request(protocol.CMD_NAME_GET)
+        if raw_name:
+            bt_name = raw_name.decode("utf-8", "replace").strip("\x00")
+
+        return HardwareInfo(
+            volume=vol,
+            max_volume=max_vol,
+            battery=battery,
+            charging=charging,
+            smart_light=smart_light,
+            smart_light_prefix=sl_prefix,
+            beep=beep,
+            beep_prefix=beep_prefix,
+            beep_slot=beep_slot,
+            shutdown_minutes=shutdown_minutes,
+            bt_mac=bt_mac,
+            bt_name=bt_name,
+        )
+
+    def set_volume(self, volume: int) -> tuple[int, int]:
+        target = max(0, min(16, int(volume)))
+        self._send(protocol.CMD_VOLUME_SET, protocol.sign_volume(target))
+        import time as _time
+        _time.sleep(0.05)
+        raw = self._try_request(protocol.CMD_VOLUME_GET)
+        if raw and len(raw) >= 2:
+            return int(raw[1]), int(raw[0])
+        return target, 16
+
+    def set_smart_light(self, enabled: bool, *, prefix: int = 0x05) -> bool:
+        self._try_request(protocol.CMD_SMART_LIGHT_SET, bytes([prefix & 0xFF, 1 if enabled else 0]), timeout_s=0.8)
+        raw = self._try_request(protocol.CMD_SMART_LIGHT_GET)
+        return (raw[1] != 0) if (raw and len(raw) >= 2) else bool(enabled)
+
+    def set_beep(self, enabled: bool, *, prefix: int = 0x0E, slot: int = 0x01) -> bool:
+        self._try_request(protocol.CMD_BEEP_SET, bytes([prefix & 0xFF, slot & 0xFF, 1 if enabled else 0]), timeout_s=0.8)
+        raw = self._try_request(protocol.CMD_BEEP_GET)
+        return (raw[2] != 0) if (raw and len(raw) >= 3) else bool(enabled)
+
+    def set_shutdown_timer(self, minutes: int) -> int:
+        mins = max(0, min(1440, int(minutes)))
+        if mins == 0:
+            self._try_request(protocol.CMD_SHUTDOWN_CANCEL, b"", timeout_s=0.8)
+        else:
+            self._try_request(protocol.CMD_SHUTDOWN_SET, mins.to_bytes(2, "big"), timeout_s=0.8)
+        raw = self._try_request(protocol.CMD_SHUTDOWN_GET)
+        return int.from_bytes(raw[:2], "big") if (raw and len(raw) >= 2) else mins
+
+    def power_off(self) -> None:
+        self._send(protocol.CMD_POWER_OFF, b"")
+
+    def sync_time(self, *, hour_format: str = "24h") -> None:
+        """Calibrate hardware RTC clock (0x77, b26 9-byte format)."""
+        from datetime import datetime
+
+        now = datetime.now()
+        hour_system = 1 if hour_format == "12h" else (2 if hour_format == "24h" else 0)
+        meridiem = 0 if now.hour < 12 else 1
+        payload = bytes([
+            (now.year >> 8) & 0xFF,
+            now.year & 0xFF,
+            now.month,
+            now.day,
+            now.hour,
+            now.minute,
+            now.second,
+            hour_system,
+            meridiem,
+        ])
+        self._try_request(protocol.CMD_TIME_SYNC, payload, timeout_s=0.8)
+
+    def set_bt_name(self, name: str) -> str:
+        clean = (name or "").strip()
+        if not clean:
+            raise RenderError("蓝牙名称不能为空")
+        encoded = clean.encode("utf-8")
+        if len(encoded) > 30:
+            raise RenderError("蓝牙名称不能超过 30 字节")
+        self._try_request(protocol.CMD_NAME_SET, encoded, timeout_s=0.8)
+        raw = self._try_request(protocol.CMD_NAME_GET)
+        return raw.decode("utf-8", "replace").strip("\x00") if raw else clean
+
+    def clear_bt_pairing(self) -> None:
+        self._try_request(protocol.CMD_PAIRING_CLEAR, b"", timeout_s=0.8)
+
+    def reset_ambient(self) -> AmbientState:
+        self._send(protocol.CMD_LIGHT_RESET, b"")
+        import time as _time
+        _time.sleep(0.12)
+        return self.get_ambient()
 
     # ------------------------------------------------------------------ bitmap
     def upload_bitmap(self, data: bytes, *, category: int, option: int,
