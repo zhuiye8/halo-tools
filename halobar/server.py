@@ -305,13 +305,11 @@ class ConsoleServer:
                     return HTTPStatus.BAD_REQUEST, {"error": f"{int_key} must be an integer"}
         for bool_key in ("smart_light", "beep", "sync_time", "clear_pairing", "power_off", "reset_ambient"):
             if bool_key in payload and payload[bool_key] is not None:
-                kwargs[bool_key] = bool(payload[bool_key])
+                if not isinstance(payload[bool_key], bool):
+                    return HTTPStatus.BAD_REQUEST, {"error": f"{bool_key} must be a boolean"}
+                kwargs[bool_key] = payload[bool_key]
         if "clock_format" in payload and payload["clock_format"] in ("24h", "12h"):
             kwargs["clock_format"] = payload["clock_format"]
-            self.service.update_config(clock_format=payload["clock_format"])
-            if self.settings is not None:
-                self.settings.clock_format = payload["clock_format"]
-                self.settings.save()
         if "bt_name" in payload and payload["bt_name"] is not None:
             name = str(payload["bt_name"]).strip()
             if not name or len(name.encode("utf-8")) > 30:
@@ -319,19 +317,35 @@ class ConsoleServer:
             kwargs["bt_name"] = name
         if not kwargs:
             return HTTPStatus.BAD_REQUEST, {"error": "no hardware parameter provided"}
-        self.service.request_hardware(**kwargs)
+        try:
+            self.service.request_hardware(**kwargs)
+        except ConnectionError as exc:
+            return HTTPStatus.CONFLICT, {"error": str(exc)}
+        if "clock_format" in kwargs:
+            self.service.update_config(clock_format=payload["clock_format"])
+            if self.settings is not None:
+                self.settings.clock_format = payload["clock_format"]
+                self.settings.save()
         return HTTPStatus.OK, {"ok": True, "status": self.status_payload()}
 
     def handle_eq(self, payload: dict) -> tuple[int, dict]:
         mode = payload.get("mode")
         bands = payload.get("bands")
-        reset = bool(payload.get("reset", False))
+        reset = payload.get("reset", False)
+        if not isinstance(reset, bool):
+            return HTTPStatus.BAD_REQUEST, {"error": "reset must be a boolean"}
+        if bands is not None and not isinstance(bands, list):
+            return HTTPStatus.BAD_REQUEST, {"error": "bands must be a list"}
+        if mode is None and bands is None and not reset:
+            return HTTPStatus.BAD_REQUEST, {"error": "no EQ parameter provided"}
         try:
             self.service.request_eq(
                 mode=int(mode) if mode is not None else None,
                 bands=[int(x) for x in bands] if isinstance(bands, list) else None,
                 reset=reset,
             )
+        except ConnectionError as exc:
+            return HTTPStatus.CONFLICT, {"error": str(exc)}
         except (TypeError, ValueError) as exc:
             return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
         return HTTPStatus.OK, {"ok": True, "status": self.status_payload()}

@@ -740,10 +740,14 @@ async function refresh() {
       syncSwatches(s.settings.color || s.color);
       syncAmbientUI(s.ambient);
       $('auto-sync-time').checked = s.settings.auto_sync_time !== false;
-      setSegValue('clock-fmt-seg', s.settings.clock_format || '24h');
+      activeClockFormat = s.settings.clock_format || '24h';
+      setSegValue('clock-fmt-seg', activeClockFormat);
     }
     syncHardwareUI(s.hardware, s.connected);
     syncEqUI(s.eq);
+    const deviceError = $('device-command-error');
+    deviceError.textContent = [s.hardware_error, s.eq_error].filter(Boolean).join(' · ');
+    deviceError.hidden = !deviceError.textContent;
     syncDeskUI(s.desk);
 
     const uploadPct = Math.round((s.upload_progress || 0) * 100);
@@ -987,46 +991,47 @@ function syncHardwareUI(hw, connected) {
     batEl.textContent = `电量 ${hw.battery}%${hw.charging ? ' · 充电' : ''}`;
     batEl.className = 'chip no-dot mono ' + (hw.battery <= 15 && !hw.charging ? 'warn' : '');
   } else {
-    batEl.hidden = true;
+    batEl.hidden = !connected;
+    batEl.textContent = '电量暂不可用';
+    batEl.className = 'chip no-dot mono';
   }
-  if (document.activeElement !== $('hw-volume')) {
+  if (!$('hw-volume').matches(':active') && volDebounce === null) {
     const maxV = Number(hw.max_volume || 16);
-    const curV = Number(hw.volume ?? maxV);
+    const curV = hw.volume;
     $('hw-volume').max = String(maxV);
-    $('hw-volume').value = String(curV);
-    $('hw-volume-val').textContent = `${curV}/${maxV}`;
+    if (curV != null) $('hw-volume').value = String(curV);
+    $('hw-volume-val').textContent = curV == null ? '暂不可用' : `${curV}/${maxV}`;
     paintSlider($('hw-volume'));
   }
-  if (document.activeElement !== $('hw-smart-light')) {
-    $('hw-smart-light').checked = hw.smart_light !== false;
+  for (const [id, value] of [['hw-smart-light', hw.smart_light], ['hw-beep', hw.beep]]) {
+    $(id).indeterminate = value == null;
+    $(id).checked = value === true;
   }
-  if (document.activeElement !== $('hw-beep')) {
-    $('hw-beep').checked = hw.beep !== false;
+  const sel = $('hw-shutdown');
+  const mins = hw.shutdown_minutes;
+  sel.value = mins == null ? '' : String(mins);
+  syncSelectUI(sel);
+  if (sel.selectedIndex < 0 && customSelects.has(sel)) {
+    customSelects.get(sel).valEl.textContent = mins == null ? '暂不可用' : `剩余 ${mins} 分钟`;
   }
-  if (document.activeElement !== $('hw-shutdown')) {
-    const mins = Number(hw.shutdown_minutes || 0);
-    const sel = $('hw-shutdown');
-    const match = Array.from(sel.options).some((o) => Number(o.value) === mins);
-    sel.value = match ? String(mins) : '0';
-    syncSelectUI(sel);
-  }
-  $('hw-bt-name').textContent = hw.bt_name || '花再 Halo PixelBar';
+  $('hw-bt-name').textContent = hw.bt_name || '名称未读取';
   $('hw-bt-mac').textContent = hw.bt_mac ? `MAC: ${hw.bt_mac}` : 'MAC: 未读取';
 }
 
 function syncEqUI(eq) {
   if (!eq) return;
-  setSegValue('eq-mode-seg', eq.mode ?? 0);
+  setSegValue('eq-mode-seg', eq.mode ?? '');
   const bands = eq.bands || [];
   document.querySelectorAll('.eq-slider').forEach((slider) => {
-    if (document.activeElement === slider) return;
+    if (slider.matches(':active') || eqBandDebounce !== null) return;
     const idx = Number(slider.dataset.band);
     const item = bands[idx];
-    const g = item ? Number(item.gain || 0) : 0;
+    slider.disabled = !item;
+    const g = item ? Number(item.gain) : 0;
     slider.value = String(g);
     paintSlider(slider);
     const valEl = document.querySelector(`[data-band-val="${idx}"]`);
-    if (valEl) valEl.textContent = `${g > 0 ? '+' : ''}${g} dB`;
+    if (valEl) valEl.textContent = !item ? '—' : `${g > 0 ? '+' : ''}${g} dB`;
   });
 }
 
@@ -1050,13 +1055,14 @@ function syncDeskUI(desk) {
   $('btn-pomo-toggle').textContent = pomo.running ? '暂停' : '开始专注';
 }
 
-async function updateHardware(patch, toastText = '') {
-  const res = await api('/api/hardware', {
-    method: 'POST',
-    body: JSON.stringify(patch),
-  });
-  if (res.error) showToast(res.error, true);
-  else if (toastText) showToast(toastText);
+async function submitDeviceCommand(path, patch) {
+  try {
+    const res = await api(path, { method: 'POST', body: JSON.stringify(patch) });
+    if (res.error) showToast(res.error, true);
+    else showToast('已提交到设备队列');
+  } catch {
+    showToast('无法连接控制台，设备操作状态未知', true);
+  }
   refresh();
 }
 
@@ -1066,26 +1072,21 @@ $('hw-volume').addEventListener('input', () => {
   paintSlider(el);
   $('hw-volume-val').textContent = `${el.value}/${el.max || 16}`;
   clearTimeout(volDebounce);
-  volDebounce = setTimeout(() => updateHardware({ volume: Number(el.value) }), 130);
+  const volume = Number(el.value);
+  volDebounce = setTimeout(() => {
+    volDebounce = null;
+    submitDeviceCommand('/api/hardware', { volume });
+  }, 130);
 });
 
-async function updateEq(patch, toastText = '') {
-  const res = await api('/api/eq', {
-    method: 'POST',
-    body: JSON.stringify(patch),
-  });
-  if (res.error) showToast(res.error, true);
-  else if (toastText) showToast(toastText);
-  refresh();
-}
-
-const EQ_LABELS = { 0: '音乐', 1: '游戏', 2: '电影', 3: '自定义' };
 $('eq-mode-seg').addEventListener('click', (e) => {
   const btn = e.target.closest('button[data-val]');
   if (!btn) return;
+  clearTimeout(eqBandDebounce);
+  eqBandDebounce = null;
   const mode = Number(btn.dataset.val);
   setSegValue('eq-mode-seg', mode);
-  updateEq({ mode }, `音效模式：${EQ_LABELS[mode] || mode}`);
+  submitDeviceCommand('/api/eq', { mode });
 });
 
 function readEqBands() {
@@ -1103,8 +1104,9 @@ document.querySelectorAll('.eq-slider').forEach((slider) => {
     if (valEl) valEl.textContent = `${g > 0 ? '+' : ''}${g} dB`;
     clearTimeout(eqBandDebounce);
     eqBandDebounce = setTimeout(() => {
+      eqBandDebounce = null;
       setSegValue('eq-mode-seg', 3);
-      updateEq({ bands: readEqBands() });
+      submitDeviceCommand('/api/eq', { bands: readEqBands() });
     }, 150);
   });
 });
@@ -1112,6 +1114,8 @@ document.querySelectorAll('.eq-slider').forEach((slider) => {
 $('eq-presets').addEventListener('click', (e) => {
   const btn = e.target.closest('button[data-eq]');
   if (!btn) return;
+  clearTimeout(eqBandDebounce);
+  eqBandDebounce = null;
   const bands = btn.dataset.eq.split(',').map(Number);
   document.querySelectorAll('.eq-slider').forEach((s) => {
     const idx = Number(s.dataset.band);
@@ -1121,19 +1125,23 @@ $('eq-presets').addEventListener('click', (e) => {
     if (valEl) valEl.textContent = `${bands[idx] > 0 ? '+' : ''}${bands[idx]} dB`;
   });
   setSegValue('eq-mode-seg', 3);
-  updateEq({ bands }, `已应用预设：${btn.textContent}`);
+  submitDeviceCommand('/api/eq', { bands });
 });
 
-$('btn-eq-reset').onclick = () => updateEq({ reset: true }, '已重置自定义 EQ');
+$('btn-eq-reset').onclick = () => {
+  clearTimeout(eqBandDebounce);
+  eqBandDebounce = null;
+  submitDeviceCommand('/api/eq', { reset: true });
+};
 
 $('hw-smart-light').onchange = () => {
   const on = $('hw-smart-light').checked;
-  updateHardware({ smart_light: on }, on ? '已开启 30 分钟智能暗屏' : '已关闭智能暗屏（桌面常亮）');
+  submitDeviceCommand('/api/hardware', { smart_light: on });
 };
 
 $('hw-beep').onchange = () => {
   const on = $('hw-beep').checked;
-  updateHardware({ beep: on }, on ? '已开启系统提示音' : '已静音系统提示音');
+  submitDeviceCommand('/api/hardware', { beep: on });
 };
 
 $('auto-sync-time').onchange = () => patchSettings(
@@ -1147,20 +1155,20 @@ $('clock-fmt-seg').addEventListener('click', (e) => {
   if (!btn) return;
   activeClockFormat = btn.dataset.val;
   setSegValue('clock-fmt-seg', activeClockFormat);
-  updateHardware({ sync_time: true, clock_format: activeClockFormat }, `时钟已校准为 ${activeClockFormat}`);
+  submitDeviceCommand('/api/hardware', { sync_time: true, clock_format: activeClockFormat });
 });
 
 $('btn-sync-time').onclick = () => {
-  updateHardware({ sync_time: true, clock_format: activeClockFormat }, '已校准音箱硬件时钟');
+  submitDeviceCommand('/api/hardware', { sync_time: true, clock_format: activeClockFormat });
 };
 
 $('hw-shutdown').onchange = () => {
   const mins = Number($('hw-shutdown').value || 0);
-  updateHardware({ shutdown_minutes: mins }, mins > 0 ? `已设定 ${mins} 分钟后关机` : '已取消定时关机');
+  submitDeviceCommand('/api/hardware', { shutdown_minutes: mins });
 };
 
 $('btn-bt-rename').onclick = async () => {
-  const cur = $('hw-bt-name').textContent || '花再 Halo PixelBar';
+  const cur = $('hw-bt-name').textContent === '名称未读取' ? '' : $('hw-bt-name').textContent;
   const next = await showConfirm({
     title: '修改音箱蓝牙名称',
     body: '最多 30 字节（约 10 个汉字或 30 个英文字符），修改后在蓝牙搜索列表中生效：',
@@ -1170,10 +1178,10 @@ $('btn-bt-rename').onclick = async () => {
     cancelText: '取消',
   });
   if (!next || next === cur) return;
-  updateHardware({ bt_name: next }, `蓝牙名已改为「${next}」`);
+  submitDeviceCommand('/api/hardware', { bt_name: next });
 };
 
-$('btn-reset-ambient').onclick = () => updateHardware({ reset_ambient: true }, '氛围灯已恢复默认');
+$('btn-reset-ambient').onclick = () => submitDeviceCommand('/api/hardware', { reset_ambient: true });
 
 $('btn-bt-clear').onclick = async () => {
   const ok = await showConfirm({
@@ -1184,7 +1192,7 @@ $('btn-bt-clear').onclick = async () => {
     danger: true,
   });
   if (!ok) return;
-  updateHardware({ clear_pairing: true }, '已清空蓝牙配对记录');
+  submitDeviceCommand('/api/hardware', { clear_pairing: true });
 };
 
 $('btn-power-off').onclick = async () => {
@@ -1196,7 +1204,7 @@ $('btn-power-off').onclick = async () => {
     danger: true,
   });
   if (!ok) return;
-  updateHardware({ power_off: true }, '已发送关机指令');
+  submitDeviceCommand('/api/hardware', { power_off: true });
 };
 
 // Desk HUD & Pomodoro & Notify API

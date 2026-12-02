@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -82,24 +83,22 @@ class EQState:
 
     @classmethod
     def from_custom_bytes(cls, payload: bytes, mode: int = 0) -> "EQState":
-        if len(payload) < 6:
-            return cls(mode=mode)
+        if len(payload) < 2:
+            raise RenderError("EQ 频段回包过短")
         raw_index = payload[0]
         count = payload[1]
         band_len = 4 if raw_index in (2, 3, 7, 16) else 6
+        if count != 6 or len(payload) < 2 + count * band_len:
+            raise RenderError("设备未返回完整的六段 EQ")
         freqs: list[int] = []
         gains: list[int] = []
         off = 2
         for _ in range(count):
-            if off + band_len > len(payload):
-                break
             freq = int.from_bytes(payload[off + 1:off + 3], "big")
             raw_gain = payload[off + 3]
             freqs.append(freq)
             gains.append(max(-6, min(6, raw_gain - 6)))
             off += band_len
-        if not freqs:
-            return cls(mode=mode, raw_index=raw_index)
         return cls(
             mode=mode,
             raw_index=raw_index,
@@ -108,7 +107,7 @@ class EQState:
         )
 
     def encode_custom_bands(self, gains_db: list[int] | tuple[int, ...]) -> bytes:
-        """Build the 24-byte ``0x44`` payload for the 6 hardware DSP bands."""
+        """Build the 24-byte A160 payload for the 6 hardware DSP bands."""
         out = bytearray()
         for idx, freq in enumerate(self.freqs):
             db = int(gains_db[idx]) if idx < len(gains_db) else 0
@@ -133,16 +132,16 @@ class EQState:
 class HardwareInfo:
     """Snapshot of A160 hardware controls (volume, battery, smart light, beep, BT, shutdown)."""
 
-    volume: int = 16
+    volume: int | None = None
     max_volume: int = 16
     battery: int | None = None
     charging: bool = False
-    smart_light: bool = True
+    smart_light: bool | None = None
     smart_light_prefix: int = 0x05
-    beep: bool = True
+    beep: bool | None = None
     beep_prefix: int = 0x0E
     beep_slot: int = 0x01
-    shutdown_minutes: int = 0
+    shutdown_minutes: int | None = None
     bt_mac: str = ""
     bt_name: str = ""
 
@@ -626,39 +625,64 @@ class Screen:
         self.set_text("", source=source)
 
     # --------------------------------------------------- hardware & DSP EQ (A160)
-    def _try_request(self, command: int, payload: bytes = b"", timeout_s: float = 0.6) -> bytes | None:
+    def _hardware_read(self, command: int, min_bytes: int = 1) -> bytes:
         try:
-            return self._request(command, payload, timeout_s=timeout_s)
-        except Exception:  # noqa: BLE001 - optional hardware query
+            raw = self._request(command, timeout_ms=600)
+        except protocol.ProtocolError as exc:
+            raise RenderError(f"指令 0x{command:02X} 回包校验失败") from exc
+        if len(raw) < min_bytes:
+            raise RenderError(f"指令 0x{command:02X} 回包过短")
+        return raw
+
+    def _try_request(self, command: int) -> bytes | None:
+        # Telemetry fields are independent. A missing field must not hide the others.
+        try:
+            return self._hardware_read(command)
+        except (OSError, RenderError):
             return None
 
     def get_eq(self) -> EQState:
-        mode_raw = self._try_request(protocol.CMD_EQ_GET)
-        mode = int(mode_raw[0]) if mode_raw else 0
-        custom_raw = self._try_request(protocol.CMD_CUSTOM_EQ_GET)
-        if custom_raw:
-            return EQState.from_custom_bytes(custom_raw, mode=mode)
-        return EQState(mode=mode)
+        mode = self._hardware_read(protocol.CMD_EQ_GET)[0]
+        return EQState.from_custom_bytes(self._hardware_read(protocol.CMD_CUSTOM_EQ_GET), mode)
+
+    def _wait_eq(self, *, mode: int | None = None, gains: tuple[int, ...] | None = None) -> EQState:
+        # A160 acknowledges the write before the DSP publishes the new values.
+        deadline = time.monotonic() + 3.0
+        while True:
+            state = self.get_eq()
+            if ((mode is None or state.mode == mode)
+                    and (gains is None or state.gains_db == gains)):
+                return state
+            if time.monotonic() >= deadline:
+                raise RenderError(f"EQ 回读与设置不符（模式 {state.mode}，增益 {state.gains_db}）")
+            time.sleep(0.1)
 
     def set_eq_mode(self, mode: int) -> EQState:
         target = max(0, min(3, int(mode)))
-        self._try_request(protocol.CMD_EQ_SET, bytes([target]), timeout_s=0.8)
-        return self.get_eq()
+        self._send(protocol.CMD_EQ_SET, bytes([target]))
+        return self._wait_eq(mode=target)
 
     def set_custom_eq(self, gains_db: list[int] | tuple[int, ...]) -> EQState:
-        cur = self.get_eq()
-        payload = cur.encode_custom_bands(gains_db)
-        self._try_request(protocol.CMD_CUSTOM_EQ_SET, payload, timeout_s=0.8)
-        # Switch active EQ mode to Custom (3) so user hears the bands immediately.
-        self._try_request(protocol.CMD_EQ_SET, bytes([3]), timeout_s=0.8)
-        return self.get_eq()
+        gains = tuple(int(gain) for gain in gains_db)
+        if len(gains) != 6 or any(abs(gain) > 6 for gain in gains):
+            raise ValueError("EQ 需要六个 -6 到 +6 dB 的增益值")
+        current = self.get_eq()
+        if current.mode != 3:
+            current = self.set_eq_mode(3)
+        # A160 applies the edited band table via 0x46 and echoes it before
+        # the persisted six-band state becomes visible through 0x43.
+        payload = current.encode_custom_bands(gains)
+        echo = self._request(protocol.CMD_CUSTOM_EQ_SWITCH, payload, timeout_ms=800)
+        if echo != payload:
+            raise RenderError("设备未确认写入六段 EQ")
+        return self._wait_eq(mode=3, gains=gains)
 
     def reset_custom_eq(self) -> EQState:
-        self._try_request(protocol.CMD_CUSTOM_EQ_RESET, b"", timeout_s=0.8)
-        return self.get_eq()
+        self._send(protocol.CMD_CUSTOM_EQ_RESET)
+        return self._wait_eq(gains=(0,) * 6)
 
     def get_hardware_info(self) -> HardwareInfo:
-        vol, max_vol = 16, 16
+        vol, max_vol = None, 16
         raw_vol = self._try_request(protocol.CMD_VOLUME_GET)
         if raw_vol and len(raw_vol) >= 2:
             max_vol, vol = int(raw_vol[0]), int(raw_vol[1])
@@ -674,17 +698,17 @@ class Screen:
             if raw_bat and raw_bat[0] <= 100:
                 battery = int(raw_bat[0])
 
-        smart_light, sl_prefix = True, 0x05
+        smart_light, sl_prefix = None, 0x05
         raw_sl = self._try_request(protocol.CMD_SMART_LIGHT_GET)
         if raw_sl and len(raw_sl) >= 2:
             sl_prefix, smart_light = int(raw_sl[0]), raw_sl[1] != 0
 
-        beep, beep_prefix, beep_slot = True, 0x0E, 0x01
+        beep, beep_prefix, beep_slot = None, 0x0E, 0x01
         raw_beep = self._try_request(protocol.CMD_BEEP_GET)
         if raw_beep and len(raw_beep) >= 3:
             beep_prefix, beep_slot, beep = int(raw_beep[0]), int(raw_beep[1]), raw_beep[2] != 0
 
-        shutdown_minutes = 0
+        shutdown_minutes = None
         raw_sd = self._try_request(protocol.CMD_SHUTDOWN_GET)
         if raw_sd and len(raw_sd) >= 2:
             shutdown_minutes = int.from_bytes(raw_sd[:2], "big")
@@ -719,29 +743,27 @@ class Screen:
         self._send(protocol.CMD_VOLUME_SET, protocol.sign_volume(target))
         import time as _time
         _time.sleep(0.05)
-        raw = self._try_request(protocol.CMD_VOLUME_GET)
-        if raw and len(raw) >= 2:
-            return int(raw[1]), int(raw[0])
-        return target, 16
+        raw = self._hardware_read(protocol.CMD_VOLUME_GET, 2)
+        return raw[1], raw[0]
 
     def set_smart_light(self, enabled: bool, *, prefix: int = 0x05) -> bool:
-        self._try_request(protocol.CMD_SMART_LIGHT_SET, bytes([prefix & 0xFF, 1 if enabled else 0]), timeout_s=0.8)
-        raw = self._try_request(protocol.CMD_SMART_LIGHT_GET)
-        return (raw[1] != 0) if (raw and len(raw) >= 2) else bool(enabled)
+        self._send(protocol.CMD_SMART_LIGHT_SET, bytes([prefix & 0xFF, 1 if enabled else 0]))
+        raw = self._hardware_read(protocol.CMD_SMART_LIGHT_GET, 2)
+        return raw[1] != 0
 
     def set_beep(self, enabled: bool, *, prefix: int = 0x0E, slot: int = 0x01) -> bool:
-        self._try_request(protocol.CMD_BEEP_SET, bytes([prefix & 0xFF, slot & 0xFF, 1 if enabled else 0]), timeout_s=0.8)
-        raw = self._try_request(protocol.CMD_BEEP_GET)
-        return (raw[2] != 0) if (raw and len(raw) >= 3) else bool(enabled)
+        self._send(protocol.CMD_BEEP_SET, bytes([prefix & 0xFF, slot & 0xFF, 1 if enabled else 0]))
+        raw = self._hardware_read(protocol.CMD_BEEP_GET, 3)
+        return raw[2] != 0
 
     def set_shutdown_timer(self, minutes: int) -> int:
         mins = max(0, min(1440, int(minutes)))
         if mins == 0:
-            self._try_request(protocol.CMD_SHUTDOWN_CANCEL, b"", timeout_s=0.8)
+            self._send(protocol.CMD_SHUTDOWN_CANCEL, b"")
         else:
-            self._try_request(protocol.CMD_SHUTDOWN_SET, mins.to_bytes(2, "big"), timeout_s=0.8)
-        raw = self._try_request(protocol.CMD_SHUTDOWN_GET)
-        return int.from_bytes(raw[:2], "big") if (raw and len(raw) >= 2) else mins
+            self._send(protocol.CMD_SHUTDOWN_SET, mins.to_bytes(2, "big"))
+        raw = self._hardware_read(protocol.CMD_SHUTDOWN_GET, 2)
+        return int.from_bytes(raw[:2], "big")
 
     def power_off(self) -> None:
         self._send(protocol.CMD_POWER_OFF, b"")
@@ -764,7 +786,7 @@ class Screen:
             hour_system,
             meridiem,
         ])
-        self._try_request(protocol.CMD_TIME_SYNC, payload, timeout_s=0.8)
+        self._send(protocol.CMD_TIME_SYNC, payload)
 
     def set_bt_name(self, name: str) -> str:
         clean = (name or "").strip()
@@ -773,18 +795,18 @@ class Screen:
         encoded = clean.encode("utf-8")
         if len(encoded) > 30:
             raise RenderError("蓝牙名称不能超过 30 字节")
-        self._try_request(protocol.CMD_NAME_SET, encoded, timeout_s=0.8)
-        raw = self._try_request(protocol.CMD_NAME_GET)
-        return raw.decode("utf-8", "replace").strip("\x00") if raw else clean
+        self._send(protocol.CMD_NAME_SET, encoded)
+        raw = self._hardware_read(protocol.CMD_NAME_GET)
+        return raw.decode("utf-8", "replace").strip("\x00")
 
     def clear_bt_pairing(self) -> None:
-        self._try_request(protocol.CMD_PAIRING_CLEAR, b"", timeout_s=0.8)
+        self._send(protocol.CMD_PAIRING_CLEAR, b"")
 
     def reset_ambient(self) -> AmbientState:
         self._send(protocol.CMD_LIGHT_RESET, b"")
         import time as _time
         _time.sleep(0.12)
-        return self.get_ambient()
+        return self.ambient_state()
 
     # ------------------------------------------------------------------ bitmap
     def upload_bitmap(self, data: bytes, *, category: int, option: int,

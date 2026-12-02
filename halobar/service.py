@@ -28,6 +28,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Callable, Protocol
 
+from .device.protocol import ProtocolError
 from .device.screen import (
     Align,
     DisplaySnapshot,
@@ -73,7 +74,9 @@ class ServiceStatus:
         "enabled": True, "effect": 1, "color": [195, 185, 255], "brightness": 100, "speed": 8,
     })
     hardware: dict[str, object] = field(default_factory=lambda: HardwareInfo().as_dict())
-    eq: dict[str, object] = field(default_factory=lambda: EQState().as_dict())
+    eq: dict[str, object] = field(default_factory=dict)
+    hardware_error: str = ""
+    eq_error: str = ""
     desk: dict[str, object] = field(default_factory=lambda: {
         "mode": "off",
         "sysmon": {"cpu_percent": 0, "ram_percent": 0, "ram_used_gb": 0.0, "ram_total_gb": 0.0},
@@ -360,19 +363,11 @@ class LyricsService:
         if not clean:
             return
         with self._lock:
+            if not self._status.connected:
+                raise ConnectionError("音箱未连接")
             merged = dict(self._hw_request or {})
             merged.update(clean)
             self._hw_request = merged
-            cur = dict(self._status.hardware)
-            if "volume" in clean:
-                cur["volume"] = max(0, min(16, int(clean["volume"])))  # type: ignore[arg-type]
-            if "smart_light" in clean:
-                cur["smart_light"] = bool(clean["smart_light"])
-            if "beep" in clean:
-                cur["beep"] = bool(clean["beep"])
-            if "shutdown_minutes" in clean:
-                cur["shutdown_minutes"] = max(0, min(1440, int(clean["shutdown_minutes"])))  # type: ignore[arg-type]
-            self._status = replace(self._status, hardware=cur, updated_at=time.time())
 
     def request_eq(self, *, mode: int | None = None, bands: list[int] | None = None,
                    reset: bool = False) -> None:
@@ -392,7 +387,11 @@ class LyricsService:
         if not req:
             return
         with self._lock:
-            merged = dict(self._eq_request or {})
+            if not self._status.connected:
+                raise ConnectionError("音箱未连接")
+            merged = {} if reset else dict(self._eq_request or {})
+            if bands is not None:
+                merged.pop("mode", None)
             merged.update(req)
             self._eq_request = merged
 
@@ -857,6 +856,12 @@ class LyricsService:
                         self._set_status(hardware=info.as_dict())
                     except Exception:  # noqa: BLE001 - periodic telemetry is best-effort
                         pass
+                    if not self._status.eq and hasattr(self._screen, "get_eq"):
+                        try:
+                            eq = await loop.run_in_executor(None, self._screen.get_eq)
+                            self._set_status(eq=eq.as_dict())
+                        except (RenderError, OSError, ProtocolError) as exc:
+                            log.debug("EQ readback unavailable: %s", exc)
                 if self._scene_request is not None:
                     with self._lock:
                         req, self._scene_request = self._scene_request, None
@@ -930,7 +935,7 @@ class LyricsService:
             except Exception as exc:  # noqa: BLE001
                 log.debug("hardware info query failed: %s", exc)
 
-        eq_dict = dict(self._status.eq)
+        eq_dict = {}
         if hasattr(screen, "get_eq"):
             try:
                 eq_state = await loop.run_in_executor(None, screen.get_eq)
@@ -943,7 +948,7 @@ class LyricsService:
                 await loop.run_in_executor(
                     None, lambda: screen.sync_time(hour_format=self.config.clock_format)
                 )
-                log.info("RTC clock calibrated (%s)", self.config.clock_format)
+                log.info("RTC calibration command sent (%s)", self.config.clock_format)
             except Exception as exc:  # noqa: BLE001
                 log.debug("RTC calibration skipped: %s", exc)
 
@@ -985,8 +990,9 @@ class LyricsService:
         screen = self._screen
         if screen is None:
             return
+        info = self._hw_info
+        error = ""
         try:
-            info = self._hw_info
             if "volume" in req and hasattr(screen, "set_volume"):
                 vol, max_vol = screen.set_volume(int(req["volume"]))  # type: ignore[arg-type]
                 info = replace(info, volume=vol, max_volume=max_vol)
@@ -1006,14 +1012,14 @@ class LyricsService:
             if req.get("sync_time") and hasattr(screen, "sync_time"):
                 fmt = str(req.get("clock_format") or self.config.clock_format)
                 screen.sync_time(hour_format=fmt)
-                log.info("RTC clock synced (%s)", fmt)
+                log.info("RTC calibration command sent (%s)", fmt)
             if "bt_name" in req and hasattr(screen, "set_bt_name"):
                 new_name = screen.set_bt_name(str(req["bt_name"]))
                 info = replace(info, bt_name=new_name)
                 log.info("bluetooth name set to %r", new_name)
             if req.get("clear_pairing") and hasattr(screen, "clear_bt_pairing"):
                 screen.clear_bt_pairing()
-                log.info("bluetooth pairing records cleared")
+                log.info("bluetooth pairing clear command sent")
             if req.get("reset_ambient") and hasattr(screen, "reset_ambient"):
                 amb = screen.reset_ambient()
                 self._set_status(ambient=amb.as_dict())
@@ -1021,10 +1027,12 @@ class LyricsService:
             if req.get("power_off") and hasattr(screen, "power_off"):
                 screen.power_off()
                 log.info("speaker power-off command sent")
-            self._hw_info = info
-            self._set_status(hardware=info.as_dict())
-        except (RenderError, OSError, ValueError) as exc:
-            self._set_status(last_error=str(exc))
+        except (RenderError, OSError, ValueError, ProtocolError) as exc:
+            error = f"设备设置未确认：{exc}"
+            self._next_hw_refresh = 0.0
+            log.warning("%s", error)
+        self._hw_info = info
+        self._set_status(hardware=info.as_dict(), hardware_error=error)
 
     def _apply_eq_request(self, req: dict[str, object]) -> None:
         screen = self._screen
@@ -1038,13 +1046,15 @@ class LyricsService:
             if "bands" in req and hasattr(screen, "set_custom_eq"):
                 eq_state = screen.set_custom_eq(req["bands"])  # type: ignore[arg-type]
                 log.info("custom 6-band EQ updated: %s", req["bands"])
-            elif "mode" in req and hasattr(screen, "set_eq_mode"):
+            if "mode" in req and hasattr(screen, "set_eq_mode"):
                 eq_state = screen.set_eq_mode(int(req["mode"]))  # type: ignore[arg-type]
-                log.info("EQ preset mode switched to %s", eq_state.mode_name)
+                log.info("EQ preset mode switched to %s", eq_state.mode)
             if eq_state is not None:
-                self._set_status(eq=eq_state.as_dict())
-        except (RenderError, OSError, ValueError) as exc:
-            self._set_status(last_error=str(exc))
+                self._set_status(eq=eq_state.as_dict(), eq_error="")
+        except (RenderError, OSError, ValueError, ProtocolError) as exc:
+            error = f"EQ 设置未确认：{exc}"
+            log.warning("%s", error)
+            self._set_status(eq={}, eq_error=error)
 
     def _effective_media_interval(self) -> float:
         if self._playback_reader is not None and self._playback_reader.sixk.online:
@@ -1281,7 +1291,12 @@ class LyricsService:
             except Exception:  # noqa: BLE001 - closing must never raise
                 pass
         self._screen = None
-        self._set_status(connected=False)
+        with self._lock:
+            self._hw_request = None
+            self._eq_request = None
+            self._hw_info = HardwareInfo()
+            self._set_status(connected=False, hardware=self._hw_info.as_dict(), eq={},
+                             eq_error="", hardware_error="")
 
     def _set_status(self, **changes: object) -> None:
         with self._lock:
