@@ -146,6 +146,16 @@ def test_console_commands_and_settings():
         assert service.config.animation == 3
         assert service.config.scroll_long_lines is False
         assert service.config.standby_after == 45
+        for style in (0, 1, 2, 3, None):
+            status, payload = fetch(f"{base}/api/settings?token={token}", "POST",
+                                    {"music_style": style})
+            assert status == 200
+            assert payload["status"]["settings"]["music_style"] == style
+            assert service.config.music_style == style
+        for invalid in (-1, 4, True, 1.5):
+            status, _ = fetch(f"{base}/api/settings?token={token}", "POST",
+                              {"music_style": invalid})
+            assert status == 400
 
         status, payload = fetch(f"{base}/api/settings?token={token}", "POST",
                                 {"animation": 9})

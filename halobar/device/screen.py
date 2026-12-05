@@ -569,7 +569,28 @@ class Screen:
             rgb = color
         else:
             rgb = self.state().rgb
-        self._send(protocol.CMD_SCREEN_SET, bytes([2, *rgb, 0, 1, category, option, template]))
+        if category == 8:
+            if option not in range(4):
+                raise ValueError("spectrum style must be 0..3")
+            self._send(protocol.CMD_SCREEN_SET, bytes([2, *rgb, 0, 1, 8, 255, 255]))
+            self._select_spectrum(rgb, option)
+        else:
+            self._send(protocol.CMD_SCREEN_SET, bytes([2, *rgb, 0, 1, category, option, template]))
+
+    def _select_spectrum(self, rgb: tuple[int, int, int], option: int) -> None:
+        # A160 remembers the last style. Action 2 enters the category but
+        # ignores its option. Action 1 selects the style after entry.
+        import time
+
+        for _ in range(2):
+            time.sleep(0.06)
+            self._send(protocol.CMD_SCREEN_SET, bytes([1, *rgb, 0, 1, 8, option, 255]))
+            for _ in range(6):
+                time.sleep(0.08)
+                state = self.state()
+                if (state.mode, state.category, state.option) == (1, 8, option):
+                    return
+        raise RenderError(f"未能确认律动 {option + 1}，设备返回 {state.raw.hex(' ')}")
 
     def show_text(
         self,
@@ -905,6 +926,9 @@ class Screen:
             self._send(protocol.CMD_SCREEN_SET,
                        bytes([1]) + snapshot.state[1:4] + bytes([0, 0]) + snapshot.state[9:12])
         self._send(protocol.CMD_SCREEN_SET, bytes([2]) + snapshot.state[1:9])
+        if snapshot.state[5:7] == bytes([1, 8]):
+            original = ScreenState.from_bytes(snapshot.state)
+            self._select_spectrum(original.rgb, original.option)
 
         import time
 

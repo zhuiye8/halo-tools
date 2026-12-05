@@ -159,6 +159,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             auto_sync_time=config.auto_sync_time,
             clock_format=config.clock_format,
             desk_mode=config.desk_mode,
+            music_style=config.music_style,
             standby_scene=config.standby_scene,
             standby_scene_option=config.standby_scene_option,
             standby_after=config.standby_after,

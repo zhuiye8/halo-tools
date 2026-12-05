@@ -35,7 +35,7 @@ _CREDIT = re.compile(
 _CREDIT_WORDS = (
     "作词", "作曲", "编曲", "制作", "监制", "出品", "发行", "统筹", "企划", "营销",
     "混音", "母带", "录音", "配唱", "和声", "吉他", "贝斯", "鼓", "键盘", "弦乐",
-    "词", "曲", "版权", "OP", "SP", "编配", "演唱", "原唱", "翻唱", "词曲",
+    "封面", "词", "曲", "版权", "OP", "SP", "编配", "演唱", "原唱", "翻唱", "词曲",
 )
 
 # A short name followed by a colon is the usual duet/role marker in Chinese lyric
@@ -100,8 +100,17 @@ class Lyrics:
             if end <= line.start:
                 if index + 1 < len(ordered):
                     end = ordered[index + 1].start
+                    # Plain LRC has no vocal end. Reserve extra reading time for
+                    # longer lines and infer a break only for a substantial gap.
+                    dwell = max(9.0, len(line.text) * 0.32)
+                    if end - line.start >= dwell + 5.0:
+                        end = line.start + dwell
                 else:
                     end = line.start + fallback_gap
+            if index + 1 < len(ordered):
+                following = ordered[index + 1].start
+                if 0 <= following - end < 5.0:
+                    end = following
             filled.append(LyricLine(line.start, line.text, end, line.translation))
         return Lyrics(filled, self.title, self.artist, self.source)
 
@@ -130,6 +139,7 @@ def parse_lrc(content: str, translation: str = "",
     names = {name.strip() for name in drop_names if name and name.strip()}
     offset = 0.0
     entries: list[tuple[float, str]] = []
+    blanks: list[float] = []
     for raw in content.splitlines():
         raw = raw.strip("\ufeff").strip()
         if not raw:
@@ -146,17 +156,27 @@ def parse_lrc(content: str, translation: str = "",
         if not stamps:
             continue
         text = _clean(_TIME_TAG.sub("", raw))
-        if not text or _is_credit(text) or text in names:
+        if _is_credit(text) or text in names:
             continue
         for match in stamps:
             minutes, seconds = int(match.group(1)), int(match.group(2))
             fraction = match.group(3) or "0"
             millis = int(fraction.ljust(3, "0")[:3])
-            entries.append((minutes * 60 + seconds + millis / 1000.0 + offset, text))
+            start = minutes * 60 + seconds + millis / 1000.0 + offset
+            if text:
+                entries.append((start, text))
+            else:
+                blanks.append(start)
     entries.sort(key=lambda item: item[0])
 
     translated = {line.start: line.text for line in parse_lrc(translation)} if translation else {}
-    lines = [LyricLine(start, text, 0.0, translated.get(start, "")) for start, text in entries]
+    # A timestamp without text marks the end of singing, never a blank frame.
+    blanks.sort()
+    lines = []
+    for i, (start, text) in enumerate(entries):
+        following = entries[i + 1][0] if i + 1 < len(entries) else float("inf")
+        end = next((b for b in blanks if start < b < following), 0.0)
+        lines.append(LyricLine(start, text, end, translated.get(start, "")))
     return lines
 
 
@@ -274,6 +294,10 @@ class NeteaseClient:
         translation = ((payload.get("tlyric") or {}).get("lyric") or "")
         names = tuple(part for part in re.split(r"[/、,&\s]+", match.artist) if part)
         lines = parse_lrc(lrc, translation, names)
+        if match.duration_ms > 0:
+            duration = match.duration_ms / 1000
+            lines = [LyricLine(x.start, x.text, x.end if x.end <= duration else 0.0,
+                               x.translation) for x in lines if x.start < duration]
         lyrics = Lyrics(lines, match.title, match.artist,
                         source="cache" if from_cache else "netease").with_ends()
         log.info("lyrics %r: %d lines (%s)", match.title, len(lyrics.lines), lyrics.source)

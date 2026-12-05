@@ -143,6 +143,7 @@ class ConsoleServer:
             "page_units": config.page_units,
             "auto_check_updates": config.auto_check_updates,
             "update_proxy": config.update_proxy,
+            "music_style": config.music_style,
             "standby_after": config.standby_after,
             "standby_scene": config.standby_scene,
             "standby_scene_option": config.standby_scene_option,
@@ -217,6 +218,8 @@ class ConsoleServer:
                 kwargs[key] = payload[key]
         if "animation" in payload:
             kwargs["animation"] = payload["animation"]
+        if "music_style" in payload:
+            kwargs["music_style"] = payload["music_style"]
         if "standby_scene" in payload:
             kwargs["standby_scene"] = payload["standby_scene"]
         if "color" in payload:
@@ -248,6 +251,7 @@ class ConsoleServer:
             self.settings.desk_mode = config.desk_mode
             self.settings.scroll_long_lines = config.scroll_long_lines
             self.settings.line_mode = config.line_mode
+            self.settings.music_style = config.music_style
             self.settings.standby_after = config.standby_after
             self.settings.standby_scene = config.standby_scene
             self.settings.standby_scene_option = config.standby_scene_option

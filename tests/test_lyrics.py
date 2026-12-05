@@ -70,3 +70,18 @@ def test_score_candidate_prefers_exact_title_and_artist():
     duration = 265.4
     assert score_candidate(exact, "如愿", "王菲", duration) > score_candidate(
         other, "如愿", "王菲", duration)
+
+def test_timed_blanks_and_long_lrc_gaps_keep_readable_text():
+    lines = parse_lrc("[00:01]甲\n[00:04]\n[00:20]乙\n[00:40]丙\n[00:42]\n[00:44]丁")
+    timed = Lyrics(lines).with_ends()
+    assert [(x.text, x.end) for x in timed.lines] == [
+        ("甲", 4), ("乙", 29), ("丙", 44), ("丁", 50)]
+    assert timed.with_ends() == timed
+
+
+def test_ignore_out_of_track_promos_before_deriving_ends(tmp_path):
+    from halobar.lyrics import NeteaseClient, SongMatch
+    payload = {"lrc": {"lyric": "[03:20]末句\n[03:26]封面设计：甲\n[99:00.01]推广"}}
+    lyrics = NeteaseClient(tmp_path)._to_lyrics(
+        payload, SongMatch(1, "歌", "歌手", 236000), from_cache=True)
+    assert [(x.text, x.end) for x in lyrics.lines] == [("末句", 206)]

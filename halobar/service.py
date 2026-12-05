@@ -67,7 +67,7 @@ class ServiceStatus:
     playing: bool = False
     line: str = ""
     display_text: str = ""
-    display_mode: str = "idle"          # idle | text | cleared | scene | standby | restored
+    display_mode: str = "idle"          # idle | text | title | music | scene | standby | restored
     display_scene: int | None = None
     color: tuple[int, int, int] = (255, 255, 255)
     ambient: dict[str, object] = field(default_factory=lambda: {
@@ -143,8 +143,7 @@ class ServiceConfig:
     lyric_lang: str = "original"        # original | translation | bilingual
     page_units: int = 32
     scroll_lead_spaces: int = 2
-    interlude_clear_after: float = 4.0
-    interlude_scene_after: float = 10.0
+    music_style: int | None = 0
     standby_scene_option: int = 0
     auto_check_updates: bool = True
     update_proxy: str = "auto"
@@ -217,6 +216,11 @@ class LyricsService:
         self._next_media_poll: float = 0.0
         self._last_media_warn_at: float = 0.0
         self._active_lyrics: Lyrics = Lyrics()
+        self._loaded_lyrics: Lyrics | None = None
+        self._missing_since: float | None = None
+        self._lookup_key = ""
+        self._lookup_generation = 0
+        self._lookup_task: asyncio.Task | None = None
 
     # ------------------------------------------------------------------ control
     def start(self) -> None:
@@ -520,9 +524,10 @@ class LyricsService:
                 status.track, status.artist, status.duration or 0.0, str(song_id)
             )
         with self._lock:
-            self._active_lyrics = lyrics
-            if self._engine is not None:
-                self._engine.set_lyrics(lyrics)
+            if self._lookup_key != status.track_key or self._status.track_key != status.track_key:
+                raise ValueError("歌曲已切换，请重新选择歌词")
+            self._lookup_generation += 1
+            self._active_lyrics = lyrics.with_ends()
             self._status = replace(
                 self._status,
                 lyrics_source=lyrics.source,
@@ -669,6 +674,7 @@ class LyricsService:
         lyric_lang: str | None = None,
         page_units: int | None = None,
         standby_after: float | None = None,
+        music_style: int | None | str = "keep",
         standby_scene: int | None | str = "keep",
         standby_scene_option: int | None = None,
         color: list[int] | tuple[int, int, int] | None | str = "keep",
@@ -705,6 +711,10 @@ class LyricsService:
                     self.config.animation = value
             if scroll_long_lines is not None:
                 self.config.scroll_long_lines = bool(scroll_long_lines)
+            if music_style != "keep":
+                if music_style is not None and (type(music_style) is not int or music_style not in range(4)):
+                    raise ValueError("music_style must be 0..3 or null")
+                self.config.music_style = music_style
             if standby_after is not None:
                 seconds = float(standby_after)
                 if not 0 <= seconds <= 600:
@@ -763,6 +773,7 @@ class LyricsService:
                 engine.config.line_mode = self.config.line_mode
                 engine.config.lyric_lang = self.config.lyric_lang
                 engine.config.page_units = self.config.page_units
+                engine.config.music_style = self.config.music_style
                 engine.config.standby_after = self.config.standby_after
                 engine.config.standby_scene = self.config.standby_scene
                 engine.config.standby_scene_option = self.config.standby_scene_option
@@ -958,6 +969,8 @@ class LyricsService:
         hw_color = self._hardware_color(self.config.color)
         if hw_color is not None:
             self._color_request = hw_color
+        self._lookup_key = ""
+        self._loaded_lyrics = None
         self._engine = LyricsEngine(screen, EngineConfig(
             poll_seconds=self.config.poll_seconds,
             media_poll_seconds=self.config.media_poll_seconds,
@@ -974,8 +987,7 @@ class LyricsService:
             lyric_lang=self.config.lyric_lang,
             page_units=self.config.page_units,
             scroll_lead_spaces=self.config.scroll_lead_spaces,
-            interlude_clear_after=self.config.interlude_clear_after,
-            interlude_scene_after=self.config.interlude_scene_after,
+            music_style=self.config.music_style,
         ))
         self._next_media_poll = 0.0
         log.info("device connected (firmware %s)", screen.firmware)
@@ -1092,6 +1104,16 @@ class LyricsService:
     async def _tick(self, loop: asyncio.AbstractEventLoop) -> None:
         assert self._engine is not None
         playback = await self._poll_playback()
+        # Players can briefly remove the session between songs. Keep the
+        # last frame instead of flashing the user's standby image or HUD.
+        if playback is not None and playback.valid:
+            self._missing_since = None
+        elif self._status.playing:
+            now = time.monotonic()
+            if self._missing_since is None:
+                self._missing_since = now
+            if now - self._missing_since < 1.5:
+                return
 
         with self._lock:
             nudges, self._nudge_queue = self._nudge_queue, []
@@ -1103,28 +1125,23 @@ class LyricsService:
             self._reset_offset_requested = False
 
         if playback is not None and playback.valid:
-            if playback.track_key != self._engine.clock.track_key:
-                saved_offset = (
-                    self.settings.get_track_offset(playback.track_key)
-                    if self.settings is not None else 0.0
-                )
-                self._engine.clock.offset = saved_offset
-                try:
-                    lyrics = await loop.run_in_executor(None, self._load_lyrics, playback)
-                except Exception as exc:  # noqa: BLE001 - lyric error must not drop HID
-                    log.warning("lyric lookup failed: %s", exc)
-                    lyrics = Lyrics(title=playback.title, artist=playback.artist, source="error")
-                with self._lock:
-                    self._active_lyrics = lyrics
-                    self._engine.set_lyrics(lyrics)
-                self._set_status(
-                    lyrics_source=lyrics.source,
-                    lyric_count=len(lyrics.lines),
-                    clock_offset=saved_offset,
-                )
-                log.info("track: %s - %s (%d lines, %s, offset=%+.1fs)",
-                         playback.title, playback.artist, len(lyrics.lines),
-                         lyrics.source, saved_offset)
+            with self._lock:
+                if playback.track_key != self._lookup_key:
+                    self._lookup_key = playback.track_key
+                    self._lookup_generation += 1
+                    if self._lookup_task is not None:
+                        self._lookup_task.cancel()
+                    self._engine.clock.offset = (
+                        self.settings.get_track_offset(playback.track_key)
+                        if self.settings is not None else 0.0
+                    )
+                    self._active_lyrics = Lyrics(title=playback.title, artist=playback.artist,
+                                                 source="loading")
+                    self._lookup_task = loop.create_task(
+                        self._fetch_track(playback, self._lookup_generation))
+                if self._loaded_lyrics is not self._active_lyrics:
+                    self._loaded_lyrics = self._active_lyrics
+                    self._engine.set_lyrics(self._active_lyrics)
 
         offset_changed = False
         if reset_offset:
@@ -1135,8 +1152,9 @@ class LyricsService:
             offset_changed = True
             log.info("clock offset reset to 0.0s")
         for seconds in nudges:
-            self._engine.clock.offset = max(-30.0, min(30.0, self._engine.clock.offset + seconds))
-            self._engine.clock.nudge(seconds)
+            previous = self._engine.clock.offset
+            self._engine.clock.offset = max(-30.0, min(30.0, previous + seconds))
+            self._engine.clock.nudge(self._engine.clock.offset - previous)
             self._engine.force_redraw()
             offset_changed = True
             log.info("clock nudged %+.1fs (offset %+.1fs)", seconds, self._engine.clock.offset)
@@ -1229,10 +1247,32 @@ class LyricsService:
             desk=desk_dict,
             clock_offset=round(self._engine.clock.offset, 2),
             lyric_index=self._engine.current_line_index,
+            lyrics_source=self._engine.lyrics.source,
             lyric_count=len(self._engine.lyrics.lines),
             smtc_health=smtc_health,
             state="following" if playback.playing else "paused",
         )
+
+    async def _fetch_track(self, playback: Playback, generation: int) -> None:
+        """Keep playback responsive and discard late results after a manual pick or skip."""
+        for delay in (0, 8, 30):
+            if delay:
+                await asyncio.sleep(delay)
+            if generation != self._lookup_generation:
+                return
+            try:
+                lyrics = (await asyncio.to_thread(self._load_lyrics, playback)).with_ends()
+            except Exception as exc:
+                log.warning("lyric lookup failed: %s", exc)
+                lyrics = Lyrics(title=playback.title, artist=playback.artist, source="error")
+            with self._lock:
+                if generation != self._lookup_generation:
+                    return
+                self._active_lyrics = lyrics
+            log.info("track: %s - %s (%d lines, %s)", playback.title, playback.artist,
+                     len(lyrics.lines), lyrics.source)
+            if lyrics:
+                return
 
     def _load_lyrics(self, playback: Playback) -> Lyrics:
         override_id = (

@@ -78,6 +78,7 @@ class Settings:
     desk_mode: str = "off"             # off | sysmon | pomodoro
     auto_check_updates: bool = True
     update_proxy: str = "auto"
+    music_style: int | None = 0
     standby_after: float = 20.0
     standby_scene: int | None = 8
     standby_scene_option: int = 0
@@ -111,6 +112,8 @@ class Settings:
         known = {item.name for item in fields(cls)}
         cleaned = {key: value for key, value in data.items() if key in known}
         settings = cls(**cleaned)
+        if type(settings.music_style) is not int or settings.music_style not in range(4):
+            settings.music_style = None
         settings.version = SETTINGS_VERSION
         settings.ensure_token()
         return settings

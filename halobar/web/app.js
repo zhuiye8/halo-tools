@@ -394,6 +394,10 @@ function renderMirror(status) {
   $('mirror-color').textContent = colorHex.toUpperCase();
   if (!status.connected) {
     $('mirror-mode').textContent = '设备未连接';
+  } else if (mode === 'music') {
+    $('mirror-mode').textContent = `PIXELBAR 256×32 · 内置律动 ${scene + 1}（示意）`;
+  } else if (mode === 'title') {
+    $('mirror-mode').textContent = 'PIXELBAR 256×32 · 歌曲信息';
   } else if (mode === 'text' && text) {
     $('mirror-mode').textContent = 'PIXELBAR 256×32 · 歌词输出';
   } else if (mode === 'standby' || mode === 'scene') {
@@ -408,13 +412,13 @@ function renderMirror(status) {
   mirrorOffCtx.fillStyle = '#000';
   mirrorOffCtx.fillRect(0, 0, 256, 32);
 
-  if (mode === 'text' && text) {
+  if ((mode === 'text' || mode === 'title') && text) {
     mirrorOffCtx.fillStyle = '#fff';
     mirrorOffCtx.font = '700 20px "Microsoft YaHei UI", "Segoe UI", sans-serif';
     mirrorOffCtx.textAlign = 'center';
     mirrorOffCtx.textBaseline = 'middle';
     mirrorOffCtx.fillText(text, 128, 17, 248);
-  } else if (mode === 'standby' || mode === 'scene') {
+  } else if (mode === 'music' || mode === 'standby' || mode === 'scene') {
     // Draw clean dot-matrix equalizer / wave representation
     mirrorOffCtx.fillStyle = '#fff';
     const bars = 28;
@@ -475,7 +479,7 @@ function renderTimeline(data) {
   const lines = (data && data.lines) || [];
   if (!lines.length) {
     box.innerHTML = `<div class="timeline-empty">${
-      data && data.title ? '暂未匹配到滚动歌词（可点右上角「换词源」手动选择）' : '播放歌曲后这里会显示实时歌词时间轴'
+      data?.source === 'loading' ? '正在获取歌词…' : data && data.title ? '暂未匹配到滚动歌词（可点右上角「换词源」手动选择）' : '播放歌曲后这里会显示实时歌词时间轴'
     }</div>`;
     lastActiveIndex = -1;
     return;
@@ -726,6 +730,7 @@ async function refresh() {
       setSegValue('linemode-seg', s.settings.line_mode || 'page');
       setSegValue('align-seg', s.settings.align || 'center');
       $('animation').value = s.settings.animation === null ? '' : String(s.settings.animation);
+      $('music-style').value = String(s.settings.music_style ?? '');
       $('standby-scene').value = s.settings.standby_scene === null ? '' : String(s.settings.standby_scene);
       $('standby').value = s.settings.standby_after;
       $('auto-update').checked = s.settings.auto_check_updates !== false;
@@ -853,6 +858,11 @@ $('align-seg').addEventListener('click', (e) => {
 $('animation').onchange = () => {
   const val = $('animation').value;
   patchSettings({ animation: val === '' ? null : Number(val) });
+};
+
+$('music-style').onchange = () => {
+  const val = $('music-style').value;
+  patchSettings({ music_style: val === '' ? null : Number(val) });
 };
 
 $('standby-scene').onchange = () => {

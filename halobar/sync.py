@@ -116,8 +116,13 @@ class ProgressClock:
                 self.position = playback.duration
             return self.position
 
+        # Advance on *every* playing tick, including ticks with fresh data.
+        # Otherwise each correction loses a tick and creates a persistent lag.
+        if playback.playing and self.playing:
+            self.position += elapsed * rate
         if playback.position is not None:
             fresh = (
+                playback.playing != self.playing or
                 playback.observed_at != self._last_observed_at
                 or playback.position != self._last_reported_pos
             )
@@ -126,16 +131,13 @@ class ProgressClock:
                 self._last_reported_pos = playback.position
                 age = max(0.0, now - playback.observed_at) if playback.playing else 0.0
                 target = max(0.0, playback.position + age * rate + self.offset)
-                if abs(target - self.position) > 0.75:
+                if not playback.playing or not self.playing or abs(target - self.position) > 0.75:
                     self.position = target
                 else:
                     self.position += (target - self.position) * 0.25
-            elif playback.playing and self.playing:
-                self.position += elapsed * rate
-        elif playback.playing and self.playing:
+        else:
             self._last_observed_at = playback.observed_at
             self._last_reported_pos = None
-            self.position += elapsed * rate
 
         if playback.duration and self.position > playback.duration:
             self.position = playback.duration
@@ -173,8 +175,7 @@ class EngineConfig:
     page_units: int = 32                   # characters per page (half-width cells)
     scroll_lead_spaces: int = 2            # delay before the first character scrolls in
     segment_fade: bool = True              # fade between pages of a long line
-    interlude_clear_after: float = 4.0     # silence longer than this clears the text
-    interlude_scene_after: float = 10.0    # longer than this falls back to a scene
+    music_style: int | None = 0  # 0..3 native spectrum, None shows track info
 
 
 class LyricsEngine:
@@ -189,11 +190,11 @@ class LyricsEngine:
         self._current_line_index: int = -1
         self._current_chunk: str | None = None
         self._current_scroll: Scroll | None = None
-        self._display_mode: str = "idle"    # idle | text | cleared | scene | standby
+        self._display_mode: str = "idle"
         self._display_scene: int | None = None
         self._paused_since: float | None = None
         self._in_standby = False
-        self._interlude_state = "none"      # none | cleared | scene
+        self._failed_style: int | None = None
         self._snapshot = None
         self._track_key = ""
 
@@ -220,9 +221,11 @@ class LyricsEngine:
         self._current_line_index = -1
         self._current_chunk = None
         self._current_scroll = None
-        self._interlude_state = "none"
 
     def force_redraw(self) -> None:
+        self._display_mode = "idle"
+        self._in_standby = False
+        self._failed_style = None
         self._current_chunk = None
         self._current_scroll = None
 
@@ -304,7 +307,7 @@ class LyricsEngine:
             if animation is None and self.config.segment_fade and (len(pages) > 1 or bilingual_split):
                 animation = 2
 
-        if chunk == self._current_chunk and scroll == self._current_scroll:
+        if self._display_mode == "text" and chunk == self._current_chunk and scroll == self._current_scroll:
             return
         self._current_chunk = chunk
         self._current_scroll = scroll
@@ -324,44 +327,38 @@ class LyricsEngine:
                  chunk.strip() or chunk)
 
     # ------------------------------------------------------------- interlude
-    def _leave_interlude(self) -> None:
-        if self._interlude_state != "none":
-            self._interlude_state = "none"
-            self._current_chunk = None
+    def _music(self, playback: Playback, position: float) -> None:
+        """Keep a song-related frame until the next line, even after seeking."""
+        self._current_line = None
+        self._current_line_index = -1
+        style = self.config.music_style
+        if (position >= 2.5 and self.lyrics.source != "loading"
+                and style is not None and self._failed_style != style):
+            if self._display_mode == "music" and self._display_scene == style:
+                return
+            try:
+                self.screen.show_scene(8, option=style)
+            except (RenderError, TimeoutError) as exc:
+                self._display_mode = "idle"
+                self._failed_style = style
+                log.warning("spectrum %d unavailable, showing title: %s", style, exc)
+            else:
+                self._display_mode = "music"
+                self._display_scene = style
+                self._current_chunk = None
+                self._current_scroll = None
+                log.info("music spectrum %d", style + 1)
+                return
+
+        title = " · ".join(part.strip() for part in (playback.title, playback.artist)
+                           if part.strip()) or "正在播放"
+        chunk = self._pages(title)[0]
+        if self._display_mode != "title" or self._current_chunk != chunk:
+            self.screen.show_text(chunk, align=self.config.align, color=self.config.color)
+            self._display_mode = "title"
+            self._display_scene = None
+            self._current_chunk = chunk
             self._current_scroll = None
-            log.debug("interlude ended")
-
-    def _handle_interlude(self, position: float) -> None:
-        """Silence between lines: keep, clear, or fall back to a scene."""
-        upcoming = next((line for line in self.lyrics.lines if line.start > position), None)
-        gap = (upcoming.start - position) if upcoming is not None else float("inf")
-
-        if gap >= self.config.interlude_scene_after:
-            if self._interlude_state != "scene":
-                self._interlude_state = "scene"
-                self._current_chunk = ""
-                self._current_scroll = None
-                if self.config.standby_scene is not None:
-                    try:
-                        self.screen.show_scene(self.config.standby_scene, option=self.config.standby_scene_option)
-                        self._display_mode = "scene"
-                        self._display_scene = self.config.standby_scene
-                        log.info("interlude %.0fs -> scene %d", gap, self.config.standby_scene)
-                    except RenderError as exc:
-                        log.warning("interlude scene failed: %s", exc)
-                else:
-                    self.screen.show_text("", align=self.config.align)
-                    self._display_mode = "cleared"
-                    self._display_scene = None
-        elif gap >= self.config.interlude_clear_after:
-            if self._interlude_state != "cleared":
-                self._interlude_state = "cleared"
-                self._current_chunk = ""
-                self._current_scroll = None
-                self._display_mode = "cleared"
-                self._display_scene = None
-                self.screen.show_text("", align=self.config.align)
-                log.info("interlude %.0fs -> cleared", gap)
 
     def _enter_standby(self) -> None:
         if self._in_standby:
@@ -398,7 +395,8 @@ class LyricsEngine:
             self._current_line_index = -1
             self._current_chunk = None
             self._current_scroll = None
-            self._interlude_state = "none"
+            self._failed_style = None
+            self._display_mode = "idle"
             self._paused_since = None
             self._leave_standby()
 
@@ -411,8 +409,6 @@ class LyricsEngine:
         self._paused_since = None
         self._leave_standby()
 
-        if not self.lyrics:
-            return
         line_idx = -1
         line: LyricLine | None = None
         for idx, candidate in enumerate(self.lyrics.lines):
@@ -421,15 +417,15 @@ class LyricsEngine:
                 line = candidate
             else:
                 break
-        if line is not None and position < line.end:
-            self._leave_interlude()
+        instrumental = (len(self.lyrics.lines) == 1 and line is not None
+                        and line.text.strip().rstrip("。.!！").lower() in
+                        {"纯音乐，请欣赏", "纯音乐,请欣赏", "纯音乐", "instrumental"})
+        if line is not None and position < line.end and not instrumental:
             self._current_line = line
             self._current_line_index = line_idx
             self._render(line, position)
         else:
-            self._current_line = None
-            self._current_line_index = -1
-            self._handle_interlude(position)
+            self._music(playback, position)
 
     # ---------------------------------------------------------------------- run
     async def run(self, duration: float | None = None, reader=None) -> None:

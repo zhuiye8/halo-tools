@@ -178,6 +178,18 @@
         </div>
 
         <div class="ctrl-row">
+          <label class="ctrl-label" for="music-style">音乐模式</label>
+          <select id="music-style" aria-describedby="music-hint">
+            <option value="0">内置律动 1</option>
+            <option value="1">内置律动 2</option>
+            <option value="2">内置律动 3</option>
+            <option value="3">内置律动 4</option>
+            <option value="">显示歌名</option>
+          </select>
+        </div>
+        <p class="hint" id="music-hint">有歌词时优先显示歌词。前奏、长间奏、尾奏和纯音乐使用所选画面。律动由音箱生成，不保证与鼓点同步。暂停后沿用待机设置。</p>
+
+        <div class="ctrl-row">
           <label class="ctrl-label" for="standby-scene">待机场景</label>
           <div style="display:flex;gap:6px;align-items:center">
             <select id="standby-scene">

@@ -316,3 +316,40 @@ def test_service_stop_from_update_thread_does_not_raise():
     t.join(5.0)
     assert not errors, f"stop() raised from update thread: {errors}"
     assert service.status().running is False
+
+def test_slow_lookup_does_not_freeze_display_or_overwrite_next_track():
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+    track = ["旧歌"]
+
+    class DelayedClient:
+        def lyrics_for(self, title, *args):
+            if title == "旧歌":
+                started.set()
+                release.wait(3)
+            return Lyrics([LyricLine(0, title + "正文", 100)], source="fake")
+
+    async def read():
+        return Playback(title=track[0], playing=True, position=3)
+
+    screen = FakeScreen()
+    service = LyricsService(ServiceConfig(poll_seconds=0.02, media_poll_seconds=0.02),
+                            screen_factory=lambda: screen, reader=read, lyrics_client=DelayedClient())
+    service.start()
+    try:
+        assert started.wait(2)
+        assert screen.texts == ["旧歌"]
+        track[0] = "新歌"
+        deadline = time.monotonic() + 2
+        while "新歌正文" not in screen.texts and time.monotonic() < deadline:
+            time.sleep(0.02)
+        release.set()
+        time.sleep(0.1)
+        assert screen.texts[-1] == "新歌正文"
+        assert "旧歌正文" not in screen.texts
+        assert service.lyrics_timeline()["lines"][0]["text"] == "新歌正文"
+    finally:
+        release.set()
+        service.stop()

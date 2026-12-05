@@ -157,48 +157,77 @@ def test_first_page_mode_never_switches():
     assert first == long_line[:16]
 
 
-def test_interlude_clears_then_falls_back_to_scene():
-    screen = FakeScreen()
-    engine = LyricsEngine(screen, EngineConfig(
-        standby_after=999, interlude_clear_after=4.0, interlude_scene_after=10.0,
-        scroll_long_lines=False, segment_fade=False))
-    engine.set_lyrics(Lyrics([
-        LyricLine(0.0, "第一句", 2.0),
-        LyricLine(30.0, "第二句", 32.0),
-    ]))
+def playing(pos, title="测试"):
+    return Playback(title=title, artist="歌手", playing=True, position=pos)
 
-    engine.tick(Playback(title="t", artist="a", playing=True, position=1.0))
+
+def test_music_stays_until_next_line_and_pause_restores_separate_scene():
+    screen = RecordingScreen()
+    scenes = []
+    screen.show_scene = lambda category, option=0: scenes.append((category, option))
+    engine = LyricsEngine(screen, EngineConfig(standby_after=0, standby_scene=6,
+                                              standby_scene_option=52, music_style=3))
+    engine.set_lyrics(Lyrics([LyricLine(20, "第一句", 23), LyricLine(40, "第二句", 43)]))
+    for pos in (0, 4, 12, 18, 20, 26, 35, 39, 40, 45):
+        engine.tick(playing(pos))
+    assert screen.texts == ["测试 · 歌手", "第一句", "第二句"]
+    assert scenes == [(8, 3)] * 3
+    engine.tick(Playback(title="测试", artist="歌手", position=46, playing=False))
+    assert scenes[-1] == (6, 52)
+    engine.tick(playing(21))
     assert screen.texts[-1] == "第一句"
-
-    # 5 s to the next line -> clear the text, stay on the text layer.
-    engine.tick(Playback(title="t", artist="a", playing=True, position=25.0))
-    assert screen.texts[-1] == ""
-    assert screen.scenes == []
-
-    # 2 s to the next line -> keep the cleared state (no scene yet)
-    engine.tick(Playback(title="t", artist="a", playing=True, position=28.0))
-    assert screen.texts[-1] == ""
-    assert screen.scenes == []
-
-    # next line starts -> renders again
-    engine.tick(Playback(title="t", artist="a", playing=True, position=30.5))
-    assert screen.texts[-1] == "第二句"
+    engine.tick(playing(28))
+    assert scenes[-1] == (8, 3)
 
 
-def test_long_interlude_switches_to_standby_scene():
+def test_missing_instrumental_and_title_only_never_clear():
     screen = FakeScreen()
-    engine = LyricsEngine(screen, EngineConfig(
-        standby_after=999, interlude_clear_after=4.0, interlude_scene_after=10.0,
-        standby_scene=8, scroll_long_lines=False, segment_fade=False))
-    engine.set_lyrics(Lyrics([
-        LyricLine(0.0, "第一句", 2.0),
-        LyricLine(40.0, "第二句", 42.0),
-    ]))
-    engine.tick(Playback(title="t", artist="a", playing=True, position=1.0))
-    engine.tick(Playback(title="t", artist="a", playing=True, position=5.0))   # 35 s gap
+    engine = LyricsEngine(screen)
+    engine.set_lyrics(Lyrics(source="loading"))
+    engine.tick(playing(51))
+    assert engine.display_mode == "title"
+    engine.set_lyrics(Lyrics(source="netease-miss"))
+    engine.tick(playing(52))
     assert screen.scenes == [8]
-    engine.tick(Playback(title="t", artist="a", playing=True, position=40.5))
-    assert screen.texts[-1] == "第二句"
+    engine.set_lyrics(Lyrics([LyricLine(4, "纯音乐，请欣赏")]))
+    engine.tick(playing(5, "纯音乐曲目"))
+    assert engine.display_mode == "music"
+    engine.config.music_style = None
+    engine.tick(playing(7, "纯音乐曲目"))
+    assert screen.texts[-1].startswith("纯音乐曲目")
+    assert all(screen.texts)
+
+
+def test_failed_spectrum_shows_title_once():
+    from halobar.device.screen import RenderError
+
+    class Unsupported(FakeScreen):
+        def show_scene(self, category, option=0):
+            self.scenes.append(category)
+            raise RenderError("unconfirmed")
+
+    screen = Unsupported()
+    engine = LyricsEngine(screen)
+    for pos in (8, 12, 17):
+        engine.tick(playing(pos))
+    assert screen.scenes == [8]
+    assert screen.texts == ["测试 · 歌手"]
+
+
+def test_fresh_clock_advances_before_correction_and_tracks_seek(monkeypatch):
+    from types import SimpleNamespace
+    now = 1000.0
+    monkeypatch.setattr("halobar.sync.time", SimpleNamespace(monotonic=lambda: now))
+    clock = ProgressClock(offset=0.25)
+    for i in range(600):
+        now = 1000 + i / 10
+        if i % 4 == 0:
+            p = Playback(title="test", playing=True, position=i / 10, observed_at=now)
+        assert abs(clock.update(p) - (i / 10 + 0.25)) < 0.001
+    assert clock.update(Playback(title="test", playing=True, position=17, observed_at=now)) == 17.25
+    assert clock.update(Playback(title="test", playing=False, position=17.1, observed_at=now)) == 17.35
+    now += 30
+    assert clock.update(Playback(title="test", playing=True, position=17.1, observed_at=now)) == 17.35
 
 
 def test_engine_writes_changing_lines_and_standby():

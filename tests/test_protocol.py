@@ -226,3 +226,31 @@ def test_ambient_state_decode_and_set_ambient_a160():
     assert off.enabled is False
     light_writes = [pkt[6:6 + pkt[5]] for pkt in sent if pkt[3] == protocol.CMD_LIGHT_SET]
     assert light_writes[0] == bytes([0x20, 7, 0, 0, 0, 0xFF, 0xFF])
+
+def test_a160_spectrum_requires_style_write_and_delayed_readback(monkeypatch):
+    from halobar.device.screen import Screen, ScreenState
+
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    screen = object.__new__(Screen)
+    screen._lyric_overlay_active = False
+    calls = []
+    screen._send = lambda command, payload: calls.append((command, payload))
+    states = iter([0, 0, 3])
+    screen.state = lambda: ScreenState.from_bytes(bytes([0, 1, 2, 3, 0, 1, 8, next(states), 255]))
+    screen.show_scene(8, option=3)
+    assert calls == [(0xEF, bytes([2, 1, 2, 3, 0, 1, 8, 255, 255])),
+                     (0xEF, bytes([1, 1, 2, 3, 0, 1, 8, 3, 255]))]
+    assert list(states) == []
+
+
+def test_spectrum_mismatch_has_bounded_retries(monkeypatch):
+    import pytest
+    from halobar.device.screen import RenderError, Screen, ScreenState
+
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    screen = object.__new__(Screen)
+    screen._lyric_overlay_active = False
+    screen._send = lambda *args: None
+    screen.state = lambda: ScreenState.from_bytes(bytes([0, 1, 2, 3, 0, 1, 8, 0, 255]))
+    with pytest.raises(RenderError):
+        screen.show_scene(8, option=3)
